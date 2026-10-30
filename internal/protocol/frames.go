@@ -1,0 +1,169 @@
+package protocol
+
+const ProtoVersion = 1
+
+type AuthFrame struct {
+	Type         string `json:"type"`
+	ProtoVersion int    `json:"proto_version"`
+	Token        string `json:"token"`
+}
+
+type MsgFrame struct {
+	Type        string `json:"type"`
+	ChatID      string `json:"chat_id"`
+	ClientMsgID string `json:"client_msg_id"`
+	Enc         string `json:"enc"`
+	Payload     string `json:"payload"`
+	ClientTS    int64  `json:"client_ts"`
+}
+
+type AckFrame struct {
+	Type   string `json:"type"`
+	ChatID string `json:"chat_id"`
+	Seq    int64  `json:"seq"`
+}
+
+type ReadFrame struct {
+	Type   string `json:"type"`
+	ChatID string `json:"chat_id"`
+	UpTo   int64  `json:"up_to"`
+	ReadTS int64  `json:"read_ts"`
+}
+
+type PresenceQueryFrame struct {
+	Type     string `json:"type"`
+	ClientID string `json:"client_id"`
+}
+
+type PongFrame struct {
+	Type string `json:"type"`
+	TS   int64  `json:"ts"`
+}
+
+type AuthOKFrame struct {
+	Type         string     `json:"type"`
+	ClientID     string     `json:"client_id"`
+	ProtoVersion int        `json:"proto_version"`
+	ServerTS     int64      `json:"server_ts"`
+	Chats        []ChatView `json:"chats"`
+	ReadHWM      []ReadHWM  `json:"read_hwm"`
+}
+
+type ChatView struct {
+	ChatID   string          `json:"chat_id"`
+	Members  []string        `json:"members"`
+	LastSeq  int64           `json:"last_seq"`
+	Presence map[string]bool `json:"presence"`
+}
+
+type ReadHWM struct {
+	ChatID string `json:"chat_id"`
+	Reader string `json:"reader"`
+	UpTo   int64  `json:"up_to"`
+	ReadTS int64  `json:"read_ts,omitempty"`
+}
+
+type AuthErrFrame struct {
+	Type   string `json:"type"`
+	Reason string `json:"reason"`
+}
+
+type PresenceFrame struct {
+	Type     string `json:"type"`
+	ClientID string `json:"client_id"`
+	Online   bool   `json:"online"`
+	TS       int64  `json:"ts"`
+}
+
+type MsgResultFrame struct {
+	Type        string      `json:"type"`
+	ChatID      string      `json:"chat_id"`
+	ClientMsgID string      `json:"client_msg_id"`
+	Seq         int64       `json:"seq"`
+	ServerTS    int64       `json:"server_ts"`
+	Recipients  []Recipient `json:"recipients"`
+}
+
+type Recipient struct {
+	ClientID string `json:"client_id"`
+	Status   string `json:"status"`
+	Code     string `json:"code,omitempty"`
+}
+
+type MsgOutFrame struct {
+	Type        string `json:"type"`
+	ChatID      string `json:"chat_id"`
+	Seq         int64  `json:"seq"`
+	From        string `json:"from"`
+	ClientMsgID string `json:"client_msg_id"`
+	Enc         string `json:"enc"`
+	Payload     string `json:"payload"`
+	ClientTS    int64  `json:"client_ts"`
+	ServerTS    int64  `json:"server_ts"`
+}
+
+type AckOutFrame struct {
+	Type     string `json:"type"`
+	ChatID   string `json:"chat_id"`
+	Seq      int64  `json:"seq"`
+	From     string `json:"from"`
+	ServerTS int64  `json:"server_ts"`
+}
+
+type ReadResultFrame struct {
+	Type   string `json:"type"`
+	ChatID string `json:"chat_id"`
+	UpTo   int64  `json:"up_to"`
+	Status string `json:"status"`
+}
+
+type ReadOutFrame struct {
+	Type     string `json:"type"`
+	ChatID   string `json:"chat_id"`
+	From     string `json:"from"`
+	UpTo     int64  `json:"up_to"`
+	ReadTS   int64  `json:"read_ts"`
+	ServerTS int64  `json:"server_ts"`
+}
+
+type PingFrame struct {
+	Type string `json:"type"`
+	TS   int64  `json:"ts"`
+}
+
+type Ref struct {
+	ChatID      string `json:"chat_id,omitempty"`
+	ClientMsgID string `json:"client_msg_id,omitempty"`
+}
+
+type ErrorFrame struct {
+	Type         string `json:"type"`
+	Code         string `json:"code"`
+	Ref          *Ref   `json:"ref,omitempty"`
+	RetryAfterMS int64  `json:"retry_after_ms,omitempty"`
+	Message      string `json:"message,omitempty"`
+}
+
+const (
+	ErrInvalidToken      = "invalid_token"
+	ErrProtoUnsupported  = "proto_version_unsupported"
+	ErrUnknownChat       = "unknown_chat"
+	ErrNotAMember        = "not_a_member"
+	ErrBufferFull        = "buffer_full"
+	ErrBufferFullGlobal  = "buffer_full_global"
+	ErrBufferUnavailable = "buffer_unavailable"
+	ErrMsgTooLarge       = "msg_too_large"
+	ErrBadRequest        = "bad_request"
+	ErrRateLimited       = "rate_limited"
+)
+
+const (
+	CloseNormal        = 1000
+	CloseGoingAway     = 1001
+	CloseTryAgainLater = 1013
+	CloseRateLimited   = 4008
+	CloseAuthFailed    = 4401
+	CloseAuthTimeout   = 4408
+	CloseSuperseded    = 4409
+	CloseInternal      = 4500
+)

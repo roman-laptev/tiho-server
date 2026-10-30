@@ -1,0 +1,239 @@
+package conn
+
+import (
+	"context"
+	"encoding/json"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"messenger/internal/config"
+	"messenger/internal/hub"
+	"messenger/internal/protocol"
+)
+
+const (
+	writeWait  = 10 * time.Second
+	pongWait   = 60 * time.Second
+	pingPeriod = 30 * time.Second
+	authWait   = 10 * time.Second
+	maxFrame   = 128 * 1024
+)
+
+type Conn struct {
+	ws  *websocket.Conn
+	hub *hub.Hub
+	cfg *config.Config
+
+	mu       sync.Mutex
+	clientID string
+	closed   bool
+	sendCh   chan []byte
+}
+
+func New(ws *websocket.Conn, h *hub.Hub, cfg *config.Config) *Conn {
+	return &Conn{
+		ws:     ws,
+		hub:    h,
+		cfg:    cfg,
+		sendCh: make(chan []byte, 64),
+	}
+}
+
+func (c *Conn) ClientID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.clientID
+}
+
+func (c *Conn) SetClientID(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.clientID = id
+}
+
+func (c *Conn) Context() context.Context {
+	return context.Background()
+}
+
+func (c *Conn) Send(frame []byte) bool {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return false
+	}
+	ch := c.sendCh
+	c.mu.Unlock()
+
+	select {
+	case ch <- frame:
+		return true
+	default:
+		c.CloseWith(protocol.CloseInternal)
+		return false
+	}
+}
+
+func (c *Conn) CloseWith(code int) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	c.mu.Unlock()
+
+	_ = c.ws.WriteControl(websocket.CloseMessage,
+		websocket.FormatCloseMessage(code, ""), time.Now().Add(writeWait))
+	_ = c.ws.Close()
+}
+
+func (c *Conn) WriteLoop() {
+	ticker := time.NewTicker(pingPeriod)
+	defer ticker.Stop()
+	for {
+		select {
+		case frame := <-c.sendCh:
+			_ = c.ws.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := c.ws.WriteMessage(websocket.TextMessage, frame); err != nil {
+				return
+			}
+		case <-ticker.C:
+			_ = c.ws.SetWriteDeadline(time.Now().Add(writeWait))
+			ping, _ := json.Marshal(protocol.PingFrame{Type: "ping", TS: time.Now().UnixMilli()})
+			if err := c.ws.WriteMessage(websocket.TextMessage, ping); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (c *Conn) ReadLoop() {
+	defer func() {
+		if id := c.ClientID(); id != "" {
+			c.hub.OnDisconnect(id)
+		}
+		_ = c.ws.Close()
+	}()
+
+	c.ws.SetReadLimit(int64(maxFrame))
+	_ = c.ws.SetReadDeadline(time.Now().Add(authWait))
+
+	authed := false
+	for !authed {
+		_, data, err := c.ws.ReadMessage()
+		if err != nil {
+			return
+		}
+		c.hub.Logger().Log(c.ClientID(), ">", string(data))
+
+		var env struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(data, &env); err != nil {
+			c.sendError(protocol.ErrBadRequest, nil, 0)
+			continue
+		}
+		if env.Type != "auth" {
+			c.sendError(protocol.ErrBadRequest, nil, 0)
+			continue
+		}
+		var af protocol.AuthFrame
+		if err := json.Unmarshal(data, &af); err != nil {
+			c.sendError(protocol.ErrBadRequest, nil, 0)
+			continue
+		}
+		id, ok, reason := c.hub.Auth(c, &af)
+		if !ok {
+			c.sendAuthErr(reason)
+			c.CloseWith(protocol.CloseAuthFailed)
+			return
+		}
+		c.SetClientID(id)
+		authed = true
+		_ = c.ws.SetReadDeadline(time.Now().Add(pongWait))
+	}
+
+	for {
+		_, data, err := c.ws.ReadMessage()
+		if err != nil {
+			return
+		}
+		_ = c.ws.SetReadDeadline(time.Now().Add(pongWait))
+		c.hub.Logger().Log(c.ClientID(), ">", string(data))
+
+		var env struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(data, &env); err != nil {
+			c.sendError(protocol.ErrBadRequest, nil, 0)
+			continue
+		}
+
+		from := c.ClientID()
+		switch env.Type {
+		case "msg":
+			var f protocol.MsgFrame
+			if err := json.Unmarshal(data, &f); err != nil {
+				c.sendError(protocol.ErrBadRequest, nil, 0)
+				continue
+			}
+			if !c.hub.RateLimit().Allow(from, "msg") {
+				c.sendError(protocol.ErrRateLimited, &protocol.Ref{ChatID: f.ChatID, ClientMsgID: f.ClientMsgID}, 100)
+				continue
+			}
+			c.hub.OnMsg(c, &f)
+		case "ack":
+			var f protocol.AckFrame
+			if err := json.Unmarshal(data, &f); err != nil {
+				c.sendError(protocol.ErrBadRequest, nil, 0)
+				continue
+			}
+			c.hub.OnAck(c, &f)
+		case "read":
+			var f protocol.ReadFrame
+			if err := json.Unmarshal(data, &f); err != nil {
+				c.sendError(protocol.ErrBadRequest, nil, 0)
+				continue
+			}
+			if !c.hub.RateLimit().Allow(from, "read") {
+				c.sendError(protocol.ErrRateLimited, &protocol.Ref{ChatID: f.ChatID}, 0)
+				continue
+			}
+			c.hub.OnRead(c, &f)
+		case "presence_query":
+			var f protocol.PresenceQueryFrame
+			if err := json.Unmarshal(data, &f); err != nil {
+				c.sendError(protocol.ErrBadRequest, nil, 0)
+				continue
+			}
+			if !c.hub.RateLimit().Allow(from, "presence_query") {
+				c.sendError(protocol.ErrRateLimited, nil, 0)
+				continue
+			}
+			c.hub.OnPresenceQuery(c, &f)
+		case "pong":
+		default:
+			c.sendError(protocol.ErrBadRequest, nil, 0)
+		}
+	}
+}
+
+func (c *Conn) sendAuthErr(reason string) {
+	b, _ := json.Marshal(protocol.AuthErrFrame{Type: "auth_err", Reason: reason})
+	c.hub.Logger().Log(c.ClientID(), "<", string(b))
+	_ = c.ws.SetWriteDeadline(time.Now().Add(writeWait))
+	_ = c.ws.WriteMessage(websocket.TextMessage, b) // синхронно, до CloseWith
+}
+
+func (c *Conn) sendError(code string, ref *protocol.Ref, retryMS int64) {
+	b, _ := json.Marshal(protocol.ErrorFrame{
+		Type:         "error",
+		Code:         code,
+		Ref:          ref,
+		RetryAfterMS: retryMS,
+	})
+	c.hub.Logger().Log(c.ClientID(), "<", string(b))
+	c.Send(b)
+}

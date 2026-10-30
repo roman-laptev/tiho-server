@@ -1,0 +1,393 @@
+package hub_test
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"messenger/internal/auth"
+	"messenger/internal/buffer"
+	"messenger/internal/chats"
+	"messenger/internal/config"
+	"messenger/internal/conn"
+	"messenger/internal/hub"
+	"messenger/internal/logger"
+	"messenger/internal/ratelimit"
+	"messenger/internal/readstore"
+	"messenger/internal/seq"
+	"messenger/internal/testclient"
+)
+
+const (
+	chatID     = "dm:alice:bob"
+	aliceToken = "alice-secret"
+	bobToken   = "bob-secret"
+	aliceID    = "alice"
+	bobID      = "bob"
+)
+
+func testServer(t *testing.T) (*httptest.Server, *hub.Hub) {
+	t.Helper()
+
+	users, err := auth.LoadUsers(writeTempFile(t, "users.json", `[
+		{"client_id":"alice","secret":"alice-secret"},
+		{"client_id":"bob","secret":"bob-secret"}
+	]`))
+	if err != nil {
+		t.Fatalf("users: %v", err)
+	}
+	chatsRepo, err := chats.Load(writeTempFile(t, "chats.json", `[
+		{"chat_id":"dm:alice:bob","members":["alice","bob"]}
+	]`))
+	if err != nil {
+		t.Fatalf("chats: %v", err)
+	}
+
+	cfg := &config.Config{
+		RateLimit: ratelimit.Config{
+			MsgPerSec:             10,
+			MsgBurst:              20,
+			AckPerSec:             20,
+			AckBurst:              50,
+			ReadPerSec:            5,
+			ReadBurst:             10,
+			PresencePerSec:        2,
+			PresenceBurst:         5,
+			PreAuthConnsPerMin:    1000,
+			PreAuthBurst:          100,
+			MaxUnauthSocketsPerIP: 100,
+			MaxTotalConns:         1000,
+			MaxFrameBytes:         131072,
+		},
+	}
+
+	rl := ratelimit.New(cfg.RateLimit)
+	h := hub.New(hub.Deps{
+		Users:     users,
+		Chats:     chatsRepo,
+		Seq:       seq.NewStore(),
+		Buffer:    buffer.NewNoopMsgBuffer(),
+		ReadStore: readstore.NewNoopReadStore(),
+		RateLimit: rl,
+		Config:    cfg,
+		Logger:    logger.New(false),
+	})
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		c := conn.New(ws, h, cfg)
+		go c.WriteLoop()
+		c.ReadLoop()
+	})
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(func() {
+		h.Shutdown()
+		srv.Close()
+	})
+	return srv, h
+}
+
+func writeTempFile(t *testing.T, name, content string) string {
+	t.Helper()
+	path := t.TempDir() + "/" + name
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	return path
+}
+
+func TestAuthOK(t *testing.T) {
+	srv, _ := testServer(t)
+	c := mustDial(t, srv.URL)
+	defer c.Close()
+
+	if err := c.Auth(aliceToken); err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+	ok, err := c.DecodeAuthOK()
+	if err != nil {
+		t.Fatalf("auth_ok: %v", err)
+	}
+	if ok.ClientID != aliceID {
+		t.Fatalf("client_id = %q, want %q", ok.ClientID, aliceID)
+	}
+	if len(ok.Chats) != 1 || ok.Chats[0].ChatID != chatID {
+		t.Fatalf("chats = %+v", ok.Chats)
+	}
+	if !ok.Chats[0].Presence[aliceID] {
+		t.Fatalf("presence[alice] should be true: %+v", ok.Chats[0].Presence)
+	}
+	if ok.Chats[0].Presence[bobID] {
+		t.Fatalf("presence[bob] should be false: %+v", ok.Chats[0].Presence)
+	}
+}
+
+func TestAuthInvalidToken(t *testing.T) {
+	srv, _ := testServer(t)
+	c := mustDial(t, srv.URL)
+	defer c.Close()
+
+	if err := c.Auth("wrong"); err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+	if _, err := c.Wait("auth_err"); err != nil {
+		t.Fatalf("auth_err: %v", err)
+	}
+}
+
+func TestPresenceBroadcast(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	bob := mustDial(t, srv.URL)
+	defer bob.Close()
+
+	if err := alice.Auth(aliceToken); err != nil {
+		t.Fatalf("alice auth: %v", err)
+	}
+	if _, err := alice.DecodeAuthOK(); err != nil {
+		t.Fatalf("alice auth_ok: %v", err)
+	}
+
+	if err := bob.Auth(bobToken); err != nil {
+		t.Fatalf("bob auth: %v", err)
+	}
+	if _, err := bob.DecodeAuthOK(); err != nil {
+		t.Fatalf("bob auth_ok: %v", err)
+	}
+
+	var sawBobOnline bool
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		p, err := alice.DecodePresence()
+		if err != nil {
+			break
+		}
+		if p.ClientID == bobID && p.Online {
+			sawBobOnline = true
+			break
+		}
+	}
+	if !sawBobOnline {
+		t.Fatal("alice did not see bob online")
+	}
+}
+
+func TestOnlineDelivery(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	bob := mustDial(t, srv.URL)
+	defer bob.Close()
+	authBoth(t, alice, bob)
+
+	const cmid = "11111111-1111-1111-1111-111111111111"
+	if err := alice.SendMsg(chatID, cmid, "hello bob"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+
+	result, err := alice.DecodeMsgResult()
+	if err != nil {
+		t.Fatalf("msg_result: %v", err)
+	}
+	if result.ClientMsgID != cmid {
+		t.Fatalf("client_msg_id = %q", result.ClientMsgID)
+	}
+	if len(result.Recipients) != 1 || result.Recipients[0].Status != "delivered" {
+		t.Fatalf("recipients = %+v", result.Recipients)
+	}
+
+	msg, err := bob.DecodeMsg()
+	if err != nil {
+		t.Fatalf("bob msg: %v", err)
+	}
+	if msg.Payload != "hello bob" {
+		t.Fatalf("payload = %q", msg.Payload)
+	}
+	if msg.From != aliceID {
+		t.Fatalf("from = %q", msg.From)
+	}
+	if msg.Seq != result.Seq {
+		t.Fatalf("seq mismatch: bob %d, result %d", msg.Seq, result.Seq)
+	}
+}
+
+func TestAckRelay(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	bob := mustDial(t, srv.URL)
+	defer bob.Close()
+	authBoth(t, alice, bob)
+
+	if err := alice.SendMsg(chatID, "c1", "hi"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	msg, err := bob.DecodeMsg()
+	if err != nil {
+		t.Fatalf("bob msg: %v", err)
+	}
+	if _, err := alice.DecodeMsgResult(); err != nil {
+		t.Fatalf("msg_result: %v", err)
+	}
+
+	if err := bob.SendAck(chatID, msg.Seq); err != nil {
+		t.Fatalf("ack: %v", err)
+	}
+	ack, err := alice.DecodeAck()
+	if err != nil {
+		t.Fatalf("alice ack: %v", err)
+	}
+	if ack.From != bobID || ack.Seq != msg.Seq {
+		t.Fatalf("ack = %+v", ack)
+	}
+}
+
+func TestReadRelay(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	bob := mustDial(t, srv.URL)
+	defer bob.Close()
+	authBoth(t, alice, bob)
+
+	if err := alice.SendMsg(chatID, "c1", "hi"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	msg, err := bob.DecodeMsg()
+	if err != nil {
+		t.Fatalf("bob msg: %v", err)
+	}
+	if _, err := alice.DecodeMsgResult(); err != nil {
+		t.Fatalf("msg_result: %v", err)
+	}
+
+	if err := bob.SendRead(chatID, msg.Seq); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	res, err := bob.Wait("read_result")
+	if err != nil {
+		t.Fatalf("read_result: %v", err)
+	}
+	s := string(res)
+	if !strings.Contains(s, `"status":"degraded"`) &&
+		!strings.Contains(s, `"status":"stored"`) &&
+		!strings.Contains(s, `"status":"delivered"`) {
+		t.Fatalf("read_result = %s", s)
+	}
+	rd, err := alice.DecodeRead()
+	if err != nil {
+		t.Fatalf("alice read: %v", err)
+	}
+	if rd.From != bobID || rd.UpTo != msg.Seq {
+		t.Fatalf("read = %+v", rd)
+	}
+}
+
+func TestUnknownChat(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	if err := alice.Auth(aliceToken); err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+	if _, err := alice.DecodeAuthOK(); err != nil {
+		t.Fatalf("auth_ok: %v", err)
+	}
+
+	if err := alice.SendMsg("dm:nope", "c1", "hi"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	e, err := alice.DecodeError()
+	if err != nil {
+		t.Fatalf("error: %v", err)
+	}
+	if e.Code != "unknown_chat" {
+		t.Fatalf("code = %q", e.Code)
+	}
+}
+
+func TestRateLimit(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	if err := alice.Auth(aliceToken); err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+	if _, err := alice.DecodeAuthOK(); err != nil {
+		t.Fatalf("auth_ok: %v", err)
+	}
+
+	for i := 0; i < 25; i++ {
+		_ = alice.SendMsg(chatID, "burst", "x")
+	}
+	e, err := alice.DecodeError()
+	if err != nil {
+		t.Fatalf("error: %v", err)
+	}
+	if e.Code != "rate_limited" {
+		t.Fatalf("code = %q, want rate_limited", e.Code)
+	}
+}
+
+func TestSupersede(t *testing.T) {
+	srv, _ := testServer(t)
+	first := mustDial(t, srv.URL)
+	defer first.Close()
+	if err := first.Auth(aliceToken); err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+	if _, err := first.DecodeAuthOK(); err != nil {
+		t.Fatalf("auth_ok: %v", err)
+	}
+
+	second := mustDial(t, srv.URL)
+	defer second.Close()
+	if err := second.Auth(aliceToken); err != nil {
+		t.Fatalf("second auth: %v", err)
+	}
+	if _, err := second.DecodeAuthOK(); err != nil {
+		t.Fatalf("second auth_ok: %v", err)
+	}
+
+	if err := first.WaitNoFrame("msg", 200*time.Millisecond); err != nil {
+		t.Fatalf("first should not receive frames after supersede: %v", err)
+	}
+}
+
+func authBoth(t *testing.T, alice, bob *testclient.Client) {
+	t.Helper()
+	if err := alice.Auth(aliceToken); err != nil {
+		t.Fatalf("alice auth: %v", err)
+	}
+	if _, err := alice.DecodeAuthOK(); err != nil {
+		t.Fatalf("alice auth_ok: %v", err)
+	}
+	if err := bob.Auth(bobToken); err != nil {
+		t.Fatalf("bob auth: %v", err)
+	}
+	if _, err := bob.DecodeAuthOK(); err != nil {
+		t.Fatalf("bob auth_ok: %v", err)
+	}
+}
+
+func mustDial(t *testing.T, baseURL string) *testclient.Client {
+	t.Helper()
+	url := "ws" + strings.TrimPrefix(baseURL, "http") + "/ws"
+	c, err := testclient.New(url)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	return c
+}

@@ -1,0 +1,25 @@
+# build
+/server
+*.exe
+*.test
+*.out
+
+# go
+/go.sum
+# (go.sum обычно коммитят, но для MVP с фиксированными версиями можно и без)
+
+# env / secrets
+.env
+*.local
+users.json
+chats.json
+config.json
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp

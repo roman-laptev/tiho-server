@@ -1,0 +1,22 @@
+{
+  "listen_addr": ":8080",
+  "redis_addr": "127.0.0.1:6379",
+  "users_file": "users.json",
+  "chats_file": "chats.json",
+  "buffer": {
+    "TTL": 259200000000000,
+    "MaxBytes": 5242880,
+    "MaxMsgs": 1000,
+    "GlobalMax": 524288000
+  },
+  "rate_limit": {
+    "MsgPerSec": 10, "MsgBurst": 20,
+    "AckPerSec": 20, "AckBurst": 50,
+    "ReadPerSec": 5, "ReadBurst": 10,
+    "PresencePerSec": 2, "PresenceBurst": 5,
+    "PreAuthConnsPerMin": 20, "PreAuthBurst": 5,
+    "MaxUnauthSocketsPerIP": 5,
+    "MaxTotalConns": 10000,
+    "MaxFrameBytes": 131072
+  }
+}

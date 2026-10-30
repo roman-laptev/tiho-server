@@ -1,0 +1,415 @@
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"sync"
+	"time"
+
+	"messenger/internal/auth"
+	"messenger/internal/buffer"
+	"messenger/internal/chats"
+	"messenger/internal/config"
+	"messenger/internal/logger"
+	"messenger/internal/protocol"
+	"messenger/internal/ratelimit"
+	"messenger/internal/readstore"
+	"messenger/internal/seq"
+)
+
+type Conn interface {
+	Send(frame []byte) bool
+	CloseWith(code int)
+	ClientID() string
+	Context() context.Context
+}
+
+type Deps struct {
+	Users     *auth.Users
+	Chats     *chats.Repo
+	Seq       *seq.Store
+	Buffer    buffer.MsgBuffer
+	ReadStore readstore.ReadStore
+	RateLimit *ratelimit.Limiter
+	Config    *config.Config
+	Logger    *logger.Logger
+}
+
+type Hub struct {
+	deps  Deps
+	mu    sync.RWMutex
+	conns map[string]Conn
+}
+
+func New(d Deps) *Hub {
+	if d.Logger == nil {
+		d.Logger = logger.New(false)
+	}
+	return &Hub{deps: d, conns: map[string]Conn{}}
+}
+
+func (h *Hub) RateLimit() *ratelimit.Limiter { return h.deps.RateLimit }
+func (h *Hub) Logger() *logger.Logger        { return h.deps.Logger }
+
+func (h *Hub) RegisterPending(c Conn) {}
+
+func (h *Hub) Auth(c Conn, f *protocol.AuthFrame) (string, bool, string) {
+	if f.ProtoVersion != protocol.ProtoVersion {
+		h.deps.Logger.Event("", "auth rejected: proto_version_unsupported")
+		return "", false, protocol.ErrProtoUnsupported
+	}
+	clientID, ok := h.deps.Users.Authenticate(f.Token)
+	if !ok {
+		h.deps.Logger.Event("", "auth rejected: invalid_token")
+		return "", false, protocol.ErrInvalidToken
+	}
+
+	h.mu.Lock()
+	old, exists := h.conns[clientID]
+	h.conns[clientID] = c
+	h.mu.Unlock()
+	if exists {
+		h.deps.Logger.Event(clientID, "superseded by new connection")
+		old.CloseWith(protocol.CloseSuperseded)
+	}
+	h.deps.Logger.Event(clientID, "connected")
+
+	now := time.Now().UnixMilli()
+
+	chatIDs := h.deps.Chats.ChatsFor(clientID)
+	views := make([]protocol.ChatView, 0, len(chatIDs))
+	for _, cid := range chatIDs {
+		chat, _ := h.deps.Chats.Get(cid)
+		views = append(views, protocol.ChatView{
+			ChatID:   cid,
+			Members:  chat.Members,
+			LastSeq:  h.deps.Seq.Last(cid),
+			Presence: h.presenceSnapshot(chat.Members),
+		})
+	}
+
+	var hwm []protocol.ReadHWM
+	if h.deps.ReadStore.Available() {
+		for _, cid := range chatIDs {
+			chat, _ := h.deps.Chats.Get(cid)
+			for _, member := range chat.Members {
+				if member == clientID {
+					continue
+				}
+				upTo, readTS, ok, err := h.deps.ReadStore.GetMax(c.Context(), member, cid)
+				if err == nil && ok {
+					hwm = append(hwm, protocol.ReadHWM{
+						ChatID: cid,
+						Reader: member,
+						UpTo:   upTo,
+						ReadTS: readTS,
+					})
+				}
+			}
+		}
+	}
+
+	h.sendToConn(c, protocol.AuthOKFrame{
+		Type:         "auth_ok",
+		ClientID:     clientID,
+		ProtoVersion: protocol.ProtoVersion,
+		ServerTS:     now,
+		Chats:        views,
+		ReadHWM:      hwm,
+	})
+
+	h.broadcastPresence(clientID, true, now)
+	h.drainBuffer(c, clientID)
+	return clientID, true, ""
+}
+
+func (h *Hub) drainBuffer(c Conn, clientID string) {
+	if !h.deps.Buffer.Available() {
+		return
+	}
+	frames, err := h.deps.Buffer.Drain(c.Context(), clientID)
+	if err != nil {
+		log.Printf("drain buffer %s: %v", clientID, err)
+		return
+	}
+	for _, frame := range frames {
+		h.deps.Logger.Log(clientID, "<", string(frame))
+		c.Send(frame)
+	}
+}
+
+func (h *Hub) OnMsg(c Conn, f *protocol.MsgFrame) {
+	from := c.ClientID()
+	now := time.Now().UnixMilli()
+
+	chat, ok := h.deps.Chats.Get(f.ChatID)
+	if !ok {
+		h.sendError(c, protocol.ErrUnknownChat, &protocol.Ref{ChatID: f.ChatID, ClientMsgID: f.ClientMsgID})
+		return
+	}
+	if !h.deps.Chats.IsMember(f.ChatID, from) {
+		h.sendError(c, protocol.ErrNotAMember, &protocol.Ref{ChatID: f.ChatID, ClientMsgID: f.ClientMsgID})
+		return
+	}
+	if len(f.Payload) > 64*1024 {
+		h.sendError(c, protocol.ErrMsgTooLarge, &protocol.Ref{ChatID: f.ChatID, ClientMsgID: f.ClientMsgID})
+		return
+	}
+	if f.Enc != "none" && f.Enc != "aesgcm-v1" {
+		h.sendError(c, protocol.ErrBadRequest, &protocol.Ref{ChatID: f.ChatID, ClientMsgID: f.ClientMsgID})
+		return
+	}
+	if f.ClientMsgID == "" {
+		h.sendError(c, protocol.ErrBadRequest, &protocol.Ref{ChatID: f.ChatID})
+		return
+	}
+
+	if h.deps.Buffer.Available() {
+		if existingSeq, found := h.deps.Buffer.Seen(c.Context(), from, f.ClientMsgID); found {
+			h.sendToConn(c, protocol.MsgResultFrame{
+				Type:        "msg_result",
+				ChatID:      f.ChatID,
+				ClientMsgID: f.ClientMsgID,
+				Seq:         existingSeq,
+				ServerTS:    now,
+				Recipients:  h.recipientsStatus(chat, from),
+			})
+			return
+		}
+	}
+
+	seq := h.deps.Seq.Next(f.ChatID)
+
+	out := protocol.MsgOutFrame{
+		Type:        "msg",
+		ChatID:      f.ChatID,
+		Seq:         seq,
+		From:        from,
+		ClientMsgID: f.ClientMsgID,
+		Enc:         f.Enc,
+		Payload:     f.Payload,
+		ClientTS:    f.ClientTS,
+		ServerTS:    now,
+	}
+	outBytes, _ := json.Marshal(out)
+
+	recipients := make([]protocol.Recipient, 0, len(chat.Members)-1)
+	for _, r := range chat.Members {
+		if r == from {
+			continue
+		}
+		status := "queued"
+		if h.deps.Buffer.Available() {
+			pushed, err := h.deps.Buffer.Push(c.Context(), r, seq, outBytes)
+			if err != nil || !pushed {
+				status = "error"
+			}
+		} else {
+			status = "error"
+		}
+		if h.sendToClient(r, out) {
+			status = "delivered"
+		}
+		rec := protocol.Recipient{ClientID: r, Status: status}
+		if status == "error" {
+			if h.deps.Buffer.Available() {
+				rec.Code = protocol.ErrBufferFull
+			} else {
+				rec.Code = protocol.ErrBufferUnavailable
+			}
+		}
+		recipients = append(recipients, rec)
+	}
+
+	h.sendToConn(c, protocol.MsgResultFrame{
+		Type:        "msg_result",
+		ChatID:      f.ChatID,
+		ClientMsgID: f.ClientMsgID,
+		Seq:         seq,
+		ServerTS:    now,
+		Recipients:  recipients,
+	})
+
+	if h.deps.Buffer.Available() {
+		_ = h.deps.Buffer.MarkSeen(c.Context(), from, f.ClientMsgID, seq)
+	}
+}
+
+func (h *Hub) OnAck(c Conn, f *protocol.AckFrame) {
+	from := c.ClientID()
+	now := time.Now().UnixMilli()
+
+	if !h.deps.Chats.IsMember(f.ChatID, from) {
+		return
+	}
+	if h.deps.Buffer.Available() {
+		_ = h.deps.Buffer.Remove(c.Context(), from, f.ChatID, f.Seq)
+	}
+
+	chat, _ := h.deps.Chats.Get(f.ChatID)
+	for _, m := range chat.Members {
+		if m == from {
+			continue
+		}
+		h.sendToClient(m, protocol.AckOutFrame{
+			Type:     "ack",
+			ChatID:   f.ChatID,
+			Seq:      f.Seq,
+			From:     from,
+			ServerTS: now,
+		})
+	}
+}
+
+func (h *Hub) OnRead(c Conn, f *protocol.ReadFrame) {
+	from := c.ClientID()
+	now := time.Now().UnixMilli()
+
+	if !h.deps.Chats.IsMember(f.ChatID, from) {
+		h.sendError(c, protocol.ErrNotAMember, &protocol.Ref{ChatID: f.ChatID})
+		return
+	}
+	if f.UpTo <= 0 {
+		h.sendError(c, protocol.ErrBadRequest, &protocol.Ref{ChatID: f.ChatID})
+		return
+	}
+
+	status := "degraded"
+	upTo := f.UpTo
+	if h.deps.ReadStore.Available() {
+		if newVal, err := h.deps.ReadStore.SetMax(c.Context(), from, f.ChatID, f.UpTo, f.ReadTS); err == nil {
+			status = "stored"
+			upTo = newVal
+		}
+	}
+
+	chat, _ := h.deps.Chats.Get(f.ChatID)
+	delivered := false
+	for _, m := range chat.Members {
+		if m == from {
+			continue
+		}
+		if h.sendToClient(m, protocol.ReadOutFrame{
+			Type:     "read",
+			ChatID:   f.ChatID,
+			From:     from,
+			UpTo:     upTo,
+			ReadTS:   f.ReadTS,
+			ServerTS: now,
+		}) {
+			delivered = true
+		}
+	}
+	if delivered && status == "stored" {
+		status = "delivered"
+	}
+
+	h.sendToConn(c, protocol.ReadResultFrame{
+		Type:   "read_result",
+		ChatID: f.ChatID,
+		UpTo:   f.UpTo,
+		Status: status,
+	})
+}
+
+func (h *Hub) OnPresenceQuery(c Conn, f *protocol.PresenceQueryFrame) {
+	h.mu.RLock()
+	_, online := h.conns[f.ClientID]
+	h.mu.RUnlock()
+	h.sendToConn(c, protocol.PresenceFrame{
+		Type:     "presence",
+		ClientID: f.ClientID,
+		Online:   online,
+		TS:       time.Now().UnixMilli(),
+	})
+}
+
+func (h *Hub) OnDisconnect(clientID string) {
+	h.mu.Lock()
+	delete(h.conns, clientID)
+	h.mu.Unlock()
+	h.deps.Logger.Event(clientID, "disconnected")
+	h.broadcastPresence(clientID, false, time.Now().UnixMilli())
+}
+
+func (h *Hub) sendToClient(clientID string, v any) bool {
+	h.mu.RLock()
+	c, ok := h.conns[clientID]
+	h.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	b, _ := json.Marshal(v)
+	h.deps.Logger.Log(clientID, "<", string(b))
+	return c.Send(b)
+}
+
+func (h *Hub) sendToConn(c Conn, v any) bool {
+	b, _ := json.Marshal(v)
+	h.deps.Logger.Log(c.ClientID(), "<", string(b))
+	return c.Send(b)
+}
+
+func (h *Hub) sendError(c Conn, code string, ref *protocol.Ref) {
+	h.deps.Logger.Event(c.ClientID(), "error: "+code)
+	h.sendToConn(c, protocol.ErrorFrame{Type: "error", Code: code, Ref: ref})
+}
+
+func (h *Hub) broadcastPresence(clientID string, online bool, ts int64) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, c := range h.conns {
+		b, _ := json.Marshal(protocol.PresenceFrame{
+			Type:     "presence",
+			ClientID: clientID,
+			Online:   online,
+			TS:       ts,
+		})
+		h.deps.Logger.Log(c.ClientID(), "<", string(b))
+		c.Send(b)
+	}
+}
+
+func (h *Hub) presenceSnapshot(members []string) map[string]bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := map[string]bool{}
+	for _, m := range members {
+		_, out[m] = h.conns[m]
+	}
+	return out
+}
+
+// recipientsStatus — статус доставки для каждого получателя (для дедупа).
+func (h *Hub) recipientsStatus(chat chats.Chat, from string) []protocol.Recipient {
+	out := make([]protocol.Recipient, 0, len(chat.Members)-1)
+	for _, m := range chat.Members {
+		if m == from {
+			continue
+		}
+		status := "queued"
+		h.mu.RLock()
+		_, online := h.conns[m]
+		h.mu.RUnlock()
+		if online {
+			status = "delivered"
+		} else if !h.deps.Buffer.Available() {
+			status = "error"
+		}
+		rec := protocol.Recipient{ClientID: m, Status: status}
+		if status == "error" {
+			rec.Code = protocol.ErrBufferUnavailable
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+func (h *Hub) Shutdown() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, c := range h.conns {
+		c.CloseWith(protocol.CloseGoingAway)
+	}
+}

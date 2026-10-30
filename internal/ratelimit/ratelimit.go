@@ -1,0 +1,132 @@
+package ratelimit
+
+import (
+	"sync"
+	"time"
+)
+
+type Config struct {
+	MsgPerSec, MsgBurst           float64
+	AckPerSec, AckBurst           float64
+	ReadPerSec, ReadBurst         float64
+	PresencePerSec, PresenceBurst float64
+
+	PreAuthConnsPerMin    float64
+	PreAuthBurst          float64
+	MaxUnauthSocketsPerIP int
+	MaxTotalConns         int
+	MaxFrameBytes         int
+}
+
+type bucket struct {
+	tokens float64
+	last   time.Time
+}
+
+func (b *bucket) allow(rate, burst float64, now time.Time) bool {
+	b.tokens += now.Sub(b.last).Seconds() * rate
+	if b.tokens > burst {
+		b.tokens = burst
+	}
+	b.last = now
+	if b.tokens >= 1 {
+		b.tokens--
+		return true
+	}
+	return false
+}
+
+type Limiter struct {
+	cfg     Config
+	mu      sync.Mutex
+	preAuth map[string]*bucket
+	post    map[string]map[string]*bucket
+	unauth  map[string]int
+	total   int
+}
+
+func New(cfg Config) *Limiter {
+	return &Limiter{
+		cfg:     cfg,
+		preAuth: map[string]*bucket{},
+		post:    map[string]map[string]*bucket{},
+		unauth:  map[string]int{},
+	}
+}
+
+func (l *Limiter) AllowPreAuthConn(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	b, ok := l.preAuth[ip]
+	if !ok {
+		b = &bucket{tokens: l.cfg.PreAuthBurst, last: now}
+		l.preAuth[ip] = b
+	}
+	return b.allow(l.cfg.PreAuthConnsPerMin/60.0, l.cfg.PreAuthBurst, now)
+}
+
+func (l *Limiter) AllowUnauthSocket(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.unauth[ip] >= l.cfg.MaxUnauthSocketsPerIP {
+		return false
+	}
+	l.unauth[ip]++
+	return true
+}
+
+func (l *Limiter) ReleaseUnauthSocket(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.unauth[ip] > 0 {
+		l.unauth[ip]--
+	}
+}
+
+func (l *Limiter) Allow(clientID, action string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var rate, burst float64
+	switch action {
+	case "msg":
+		rate, burst = l.cfg.MsgPerSec, l.cfg.MsgBurst
+	case "ack":
+		rate, burst = l.cfg.AckPerSec, l.cfg.AckBurst
+	case "read":
+		rate, burst = l.cfg.ReadPerSec, l.cfg.ReadBurst
+	case "presence_query":
+		rate, burst = l.cfg.PresencePerSec, l.cfg.PresenceBurst
+	default:
+		return false
+	}
+	m, ok := l.post[clientID]
+	if !ok {
+		m = map[string]*bucket{}
+		l.post[clientID] = m
+	}
+	b, ok := m[action]
+	if !ok {
+		b = &bucket{tokens: burst, last: time.Now()}
+		m[action] = b
+	}
+	return b.allow(rate, burst, time.Now())
+}
+
+func (l *Limiter) AllowTotalConn() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.total >= l.cfg.MaxTotalConns {
+		return false
+	}
+	l.total++
+	return true
+}
+
+func (l *Limiter) ReleaseTotalConn() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.total > 0 {
+		l.total--
+	}
+}
