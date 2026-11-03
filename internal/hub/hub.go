@@ -69,7 +69,7 @@ func (h *Hub) Auth(c Conn, f *protocol.AuthFrame) (string, bool, string) {
 	old, exists := h.conns[clientID]
 	h.conns[clientID] = c
 	h.mu.Unlock()
-	if exists {
+	if exists && old != c {
 		h.deps.Logger.Event(clientID, "superseded by new connection")
 		old.CloseWith(protocol.CloseSuperseded)
 	}
@@ -325,12 +325,19 @@ func (h *Hub) OnPresenceQuery(c Conn, f *protocol.PresenceQueryFrame) {
 	})
 }
 
-func (h *Hub) OnDisconnect(clientID string) {
+// OnDisconnect удаляет сокет из conns, только если это тот же сокет,
+// что там сейчас (supersede: старый сокет не должен удалять новый).
+func (h *Hub) OnDisconnect(c Conn, clientID string) {
 	h.mu.Lock()
-	delete(h.conns, clientID)
+	cur, ok := h.conns[clientID]
+	if ok && cur == c {
+		delete(h.conns, clientID)
+	}
 	h.mu.Unlock()
-	h.deps.Logger.Event(clientID, "disconnected")
-	h.broadcastPresence(clientID, false, time.Now().UnixMilli())
+	if ok && cur == c {
+		h.deps.Logger.Event(clientID, "disconnected")
+		h.broadcastPresence(clientID, false, time.Now().UnixMilli())
+	}
 }
 
 func (h *Hub) sendToClient(clientID string, v any) bool {
@@ -356,19 +363,42 @@ func (h *Hub) sendError(c Conn, code string, ref *protocol.Ref) {
 	h.sendToConn(c, protocol.ErrorFrame{Type: "error", Code: code, Ref: ref})
 }
 
+// broadcastPresence шлёт presence только тем, у кого есть общий чат с clientID.
+// Себе не шлём.
 func (h *Hub) broadcastPresence(clientID string, online bool, ts int64) {
+	b, _ := json.Marshal(protocol.PresenceFrame{
+		Type:     "presence",
+		ClientID: clientID,
+		Online:   online,
+		TS:       ts,
+	})
+
 	h.mu.RLock()
-	defer h.mu.RUnlock()
+	targets := make([]Conn, 0, len(h.conns))
 	for _, c := range h.conns {
-		b, _ := json.Marshal(protocol.PresenceFrame{
-			Type:     "presence",
-			ClientID: clientID,
-			Online:   online,
-			TS:       ts,
-		})
+		if c.ClientID() == clientID {
+			continue
+		}
+		if h.shareChat(clientID, c.ClientID()) {
+			targets = append(targets, c)
+		}
+	}
+	h.mu.RUnlock()
+
+	for _, c := range targets {
 		h.deps.Logger.Log(c.ClientID(), "<", string(b))
 		c.Send(b)
 	}
+}
+
+// shareChat — есть ли чат, где оба clientID — члены.
+func (h *Hub) shareChat(a, b string) bool {
+	for _, cid := range h.deps.Chats.ChatsFor(a) {
+		if h.deps.Chats.IsMember(cid, b) {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Hub) presenceSnapshot(members []string) map[string]bool {
@@ -381,7 +411,6 @@ func (h *Hub) presenceSnapshot(members []string) map[string]bool {
 	return out
 }
 
-// recipientsStatus — статус доставки для каждого получателя (для дедупа).
 func (h *Hub) recipientsStatus(chat chats.Chat, from string) []protocol.Recipient {
 	out := make([]protocol.Recipient, 0, len(chat.Members)-1)
 	for _, m := range chat.Members {

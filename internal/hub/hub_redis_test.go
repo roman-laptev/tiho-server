@@ -1,6 +1,7 @@
 package hub_test
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -21,7 +22,7 @@ import (
 	"messenger/internal/seq"
 )
 
-func redisTestServer(t *testing.T) (*httptest.Server, *hub.Hub) {
+func redisTestServer(t *testing.T) (*httptest.Server, *hub.Hub, string, string) {
 	t.Helper()
 
 	rdb, err := buffer.NewRedis("127.0.0.1:6379")
@@ -29,7 +30,15 @@ func redisTestServer(t *testing.T) (*httptest.Server, *hub.Hub) {
 		t.Skipf("redis unavailable: %v", err)
 	}
 
-	suffix := t.Name()
+	ctx := context.Background()
+	_ = rdb.FlushDB(ctx).Err()
+	t.Cleanup(func() {
+		_ = rdb.FlushDB(ctx).Err()
+	})
+
+	// Уникальный suffix между запусками (nano), чтобы не пересекаться
+	// с прошлыми прогонами, даже если FlushDB почему-то не сработал.
+	suffix := fmt.Sprintf("%s_%d", t.Name(), time.Now().UnixNano())
 	alice := "alice_" + suffix
 	bob := "bob_" + suffix
 	chat := "dm:" + alice + ":" + bob
@@ -98,11 +107,11 @@ func redisTestServer(t *testing.T) (*httptest.Server, *hub.Hub) {
 		h.Shutdown()
 		srv.Close()
 	})
-	return srv, h
+	return srv, h, bob, chat
 }
 
 func TestOfflineBuffer(t *testing.T) {
-	srv, _ := redisTestServer(t)
+	srv, _, _, _ := redisTestServer(t)
 
 	alice := mustDial(t, srv.URL)
 	defer alice.Close()
@@ -114,7 +123,6 @@ func TestOfflineBuffer(t *testing.T) {
 		t.Fatalf("alice auth_ok: %v", err)
 	}
 	chat := ok.Chats[0].ChatID
-	t.Logf("chat = %s, members = %+v", chat, ok.Chats[0].Members)
 
 	if err := alice.SendMsg(chat, "offline-1", "hello offline"); err != nil {
 		t.Fatalf("send: %v", err)
@@ -123,7 +131,6 @@ func TestOfflineBuffer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("msg_result: %v", err)
 	}
-	t.Logf("result recipients = %+v", result.Recipients)
 	if len(result.Recipients) != 1 || result.Recipients[0].Status != "queued" {
 		t.Fatalf("recipients = %+v (want queued)", result.Recipients)
 	}
@@ -161,7 +168,7 @@ func TestOfflineBuffer(t *testing.T) {
 }
 
 func TestSeenDedup(t *testing.T) {
-	srv, _ := redisTestServer(t)
+	srv, _, _, _ := redisTestServer(t)
 
 	alice := mustDial(t, srv.URL)
 	defer alice.Close()
@@ -183,7 +190,7 @@ func TestSeenDedup(t *testing.T) {
 		t.Fatalf("bob auth_ok: %v", err)
 	}
 
-	const cmid = "dedup-1"
+	cmid := fmt.Sprintf("dedup-%d", time.Now().UnixNano())
 	if err := alice.SendMsg(chat, cmid, "one"); err != nil {
 		t.Fatalf("send 1: %v", err)
 	}
@@ -211,22 +218,18 @@ func TestSeenDedup(t *testing.T) {
 }
 
 func TestReadHWMPersisted(t *testing.T) {
-	srv, _ := redisTestServer(t)
-
-	bobID := "bob_" + t.Name()
+	srv, _, bobID, chat := redisTestServer(t)
 
 	alice := mustDial(t, srv.URL)
 	defer alice.Close()
 	if err := alice.Auth("alice-secret"); err != nil {
 		t.Fatalf("alice auth: %v", err)
 	}
-	ok, err := alice.DecodeAuthOK()
-	if err != nil {
+	if _, err := alice.DecodeAuthOK(); err != nil {
 		t.Fatalf("alice auth_ok: %v", err)
 	}
-	chat := ok.Chats[0].ChatID
 
-	if err := alice.SendMsg(chat, "hwm-1", "hi"); err != nil {
+	if err := alice.SendMsg(chat, fmt.Sprintf("hwm-%d", time.Now().UnixNano()), "hi"); err != nil {
 		t.Fatalf("send: %v", err)
 	}
 	result, err := alice.DecodeMsgResult()

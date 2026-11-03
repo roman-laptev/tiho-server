@@ -112,7 +112,7 @@ func (c *Conn) WriteLoop() {
 func (c *Conn) ReadLoop() {
 	defer func() {
 		if id := c.ClientID(); id != "" {
-			c.hub.OnDisconnect(id)
+			c.hub.OnDisconnect(c, id)
 		}
 		_ = c.ws.Close()
 	}()
@@ -224,7 +224,7 @@ func (c *Conn) sendAuthErr(reason string) {
 	b, _ := json.Marshal(protocol.AuthErrFrame{Type: "auth_err", Reason: reason})
 	c.hub.Logger().Log(c.ClientID(), "<", string(b))
 	_ = c.ws.SetWriteDeadline(time.Now().Add(writeWait))
-	_ = c.ws.WriteMessage(websocket.TextMessage, b) // синхронно, до CloseWith
+	_ = c.ws.WriteMessage(websocket.TextMessage, b)
 }
 
 func (c *Conn) sendError(code string, ref *protocol.Ref, retryMS int64) {
