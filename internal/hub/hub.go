@@ -191,6 +191,7 @@ func (h *Hub) OnMsg(c Conn, f *protocol.MsgFrame) {
 		Payload:     f.Payload,
 		ClientTS:    f.ClientTS,
 		ServerTS:    now,
+		ReplyTo:     f.ReplyTo,
 	}
 	outBytes, _ := json.Marshal(out)
 
@@ -363,8 +364,6 @@ func (h *Hub) sendError(c Conn, code string, ref *protocol.Ref) {
 	h.sendToConn(c, protocol.ErrorFrame{Type: "error", Code: code, Ref: ref})
 }
 
-// broadcastPresence шлёт presence только тем, у кого есть общий чат с clientID.
-// Себе не шлём.
 func (h *Hub) broadcastPresence(clientID string, online bool, ts int64) {
 	b, _ := json.Marshal(protocol.PresenceFrame{
 		Type:     "presence",
@@ -391,7 +390,6 @@ func (h *Hub) broadcastPresence(clientID string, online bool, ts int64) {
 	}
 }
 
-// shareChat — есть ли чат, где оба clientID — члены.
 func (h *Hub) shareChat(a, b string) bool {
 	for _, cid := range h.deps.Chats.ChatsFor(a) {
 		if h.deps.Chats.IsMember(cid, b) {

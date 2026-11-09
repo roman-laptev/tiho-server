@@ -2,19 +2,28 @@ package protocol
 
 const ProtoVersion = 1
 
+// ---- Клиент → сервер ----
+
 type AuthFrame struct {
 	Type         string `json:"type"`
 	ProtoVersion int    `json:"proto_version"`
 	Token        string `json:"token"`
 }
 
+type ReplyTo struct {
+	Seq     int64  `json:"seq"`
+	From    string `json:"from"`
+	Preview string `json:"preview"`
+}
+
 type MsgFrame struct {
-	Type        string `json:"type"`
-	ChatID      string `json:"chat_id"`
-	ClientMsgID string `json:"client_msg_id"`
-	Enc         string `json:"enc"`
-	Payload     string `json:"payload"`
-	ClientTS    int64  `json:"client_ts"`
+	Type        string   `json:"type"`
+	ChatID      string   `json:"chat_id"`
+	ClientMsgID string   `json:"client_msg_id"`
+	Enc         string   `json:"enc"`
+	Payload     string   `json:"payload"`
+	ClientTS    int64    `json:"client_ts"`
+	ReplyTo     *ReplyTo `json:"reply_to,omitempty"`
 }
 
 type AckFrame struct {
@@ -39,6 +48,8 @@ type PongFrame struct {
 	Type string `json:"type"`
 	TS   int64  `json:"ts"`
 }
+
+// ---- Сервер → клиент ----
 
 type AuthOKFrame struct {
 	Type         string     `json:"type"`
@@ -91,15 +102,16 @@ type Recipient struct {
 }
 
 type MsgOutFrame struct {
-	Type        string `json:"type"`
-	ChatID      string `json:"chat_id"`
-	Seq         int64  `json:"seq"`
-	From        string `json:"from"`
-	ClientMsgID string `json:"client_msg_id"`
-	Enc         string `json:"enc"`
-	Payload     string `json:"payload"`
-	ClientTS    int64  `json:"client_ts"`
-	ServerTS    int64  `json:"server_ts"`
+	Type        string   `json:"type"`
+	ChatID      string   `json:"chat_id"`
+	Seq         int64    `json:"seq"`
+	From        string   `json:"from"`
+	ClientMsgID string   `json:"client_msg_id"`
+	Enc         string   `json:"enc"`
+	Payload     string   `json:"payload"`
+	ClientTS    int64    `json:"client_ts"`
+	ServerTS    int64    `json:"server_ts"`
+	ReplyTo     *ReplyTo `json:"reply_to,omitempty"`
 }
 
 type AckOutFrame struct {
