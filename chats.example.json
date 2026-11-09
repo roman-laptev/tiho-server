@@ -1,3 +1,5 @@
 [
-  {"chat_id": "dm:alice:bob", "members": ["alice", "bob"]}
+  {"chat_id": "dm:alice:bob",      "members": ["alice", "bob"]},
+  {"chat_id": "dm:deepseek:alice", "members": ["deepseek", "alice"]},
+  {"chat_id": "dm:deepseek:bob",   "members": ["deepseek", "bob"]}
 ]
