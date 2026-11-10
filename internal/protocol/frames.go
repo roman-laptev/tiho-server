@@ -16,14 +16,21 @@ type ReplyTo struct {
 	Preview string `json:"preview"`
 }
 
+type ForwardedFrom struct {
+	ChatID string `json:"chat_id"`
+	From   string `json:"from"`
+	Seq    int64  `json:"seq"`
+}
+
 type MsgFrame struct {
-	Type        string   `json:"type"`
-	ChatID      string   `json:"chat_id"`
-	ClientMsgID string   `json:"client_msg_id"`
-	Enc         string   `json:"enc"`
-	Payload     string   `json:"payload"`
-	ClientTS    int64    `json:"client_ts"`
-	ReplyTo     *ReplyTo `json:"reply_to,omitempty"`
+	Type          string         `json:"type"`
+	ChatID        string         `json:"chat_id"`
+	ClientMsgID   string         `json:"client_msg_id"`
+	Enc           string         `json:"enc"`
+	Payload       string         `json:"payload"`
+	ClientTS      int64          `json:"client_ts"`
+	ReplyTo       *ReplyTo       `json:"reply_to,omitempty"`
+	ForwardedFrom *ForwardedFrom `json:"forwarded_from,omitempty"`
 }
 
 type AckFrame struct {
@@ -102,16 +109,17 @@ type Recipient struct {
 }
 
 type MsgOutFrame struct {
-	Type        string   `json:"type"`
-	ChatID      string   `json:"chat_id"`
-	Seq         int64    `json:"seq"`
-	From        string   `json:"from"`
-	ClientMsgID string   `json:"client_msg_id"`
-	Enc         string   `json:"enc"`
-	Payload     string   `json:"payload"`
-	ClientTS    int64    `json:"client_ts"`
-	ServerTS    int64    `json:"server_ts"`
-	ReplyTo     *ReplyTo `json:"reply_to,omitempty"`
+	Type          string         `json:"type"`
+	ChatID        string         `json:"chat_id"`
+	Seq           int64          `json:"seq"`
+	From          string         `json:"from"`
+	ClientMsgID   string         `json:"client_msg_id"`
+	Enc           string         `json:"enc"`
+	Payload       string         `json:"payload"`
+	ClientTS      int64          `json:"client_ts"`
+	ServerTS      int64          `json:"server_ts"`
+	ReplyTo       *ReplyTo       `json:"reply_to,omitempty"`
+	ForwardedFrom *ForwardedFrom `json:"forwarded_from,omitempty"`
 }
 
 type AckOutFrame struct {

@@ -182,16 +182,17 @@ func (h *Hub) OnMsg(c Conn, f *protocol.MsgFrame) {
 	seq := h.deps.Seq.Next(f.ChatID)
 
 	out := protocol.MsgOutFrame{
-		Type:        "msg",
-		ChatID:      f.ChatID,
-		Seq:         seq,
-		From:        from,
-		ClientMsgID: f.ClientMsgID,
-		Enc:         f.Enc,
-		Payload:     f.Payload,
-		ClientTS:    f.ClientTS,
-		ServerTS:    now,
-		ReplyTo:     f.ReplyTo,
+		Type:          "msg",
+		ChatID:        f.ChatID,
+		Seq:           seq,
+		From:          from,
+		ClientMsgID:   f.ClientMsgID,
+		Enc:           f.Enc,
+		Payload:       f.Payload,
+		ClientTS:      f.ClientTS,
+		ServerTS:      now,
+		ReplyTo:       f.ReplyTo,
+		ForwardedFrom: f.ForwardedFrom,
 	}
 	outBytes, _ := json.Marshal(out)
 
@@ -326,8 +327,6 @@ func (h *Hub) OnPresenceQuery(c Conn, f *protocol.PresenceQueryFrame) {
 	})
 }
 
-// OnDisconnect удаляет сокет из conns, только если это тот же сокет,
-// что там сейчас (supersede: старый сокет не должен удалять новый).
 func (h *Hub) OnDisconnect(c Conn, clientID string) {
 	h.mu.Lock()
 	cur, ok := h.conns[clientID]

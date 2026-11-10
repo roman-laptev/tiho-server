@@ -82,7 +82,7 @@ reason: invalid_token, proto_version_unsupported. После auth_err — зак
 
 Производная от активных сокетов. Хранилища нет (map в памяти).
 
-### 3.1. Broadcast при смене статуса (сервер → все аутентифицированные)
+### 3.1. Broadcast при смене статуса (сервер → все аутентифицированные, у кого есть общий чат)
 
 {"type":"presence","client_id":"bob","online":false,"ts":1698765432100}
 
@@ -107,7 +107,9 @@ reason: invalid_token, proto_version_unsupported. После auth_err — зак
   "client_msg_id":"<uuidv4>",
   "enc":"none",
   "payload":"hello",
-  "client_ts":1698765432000
+  "client_ts":1698765432000,
+  "reply_to":{"seq":41,"from":"bob","preview":"..."},     // опционально, §4.6
+  "forwarded_from":{"chat_id":"dm:alice:bob","from":"bob","seq":40}  // опционально, §4.7
 }
 
 - from берётся из auth-сессии, не из кадра.
@@ -115,6 +117,7 @@ reason: invalid_token, proto_version_unsupported. После auth_err — зак
 - enc — задел под E2E: сейчас "none", позже "aesgcm-v1".
 - payload — строка. Лимит MAX_MSG_BYTES = 64 KB.
 - chat_id должен существовать и содержать отправителя — иначе unknown_chat / not_a_member.
+- reply_to / forwarded_from — опциональные, сервер не валидирует (пробрасывает).
 
 ### 4.2. Сервер: обработка
 
@@ -154,12 +157,43 @@ delivered = «ушло в TCP-сокет», не «обработано». Ре�
   "enc":"none",
   "payload":"hello",
   "client_ts":1698765432000,
-  "server_ts":1698765432050
+  "server_ts":1698765432050,
+  "reply_to":{...},        // если было
+  "forwarded_from":{...}   // если было
 }
 
 ### 4.5. Доставка буфера при реконнекте B
 
 После auth_ok сервер сразу вычитывает msg_buffer:{B} и шлёт все msg в порядке seq (по возрастанию), затем новые. Клиент шлёт ack на каждое.
+
+### 4.6. Reply (ответ на сообщение)
+
+msg может содержать опциональное поле reply_to:
+
+{"type":"msg", ..., "reply_to":{"seq":42,"from":"bob","preview":"текст..."}}
+
+- seq — seq исходного сообщения (в том же чате).
+- from — автор исходного.
+- preview — plaintext-превью (до 60 символов + "...").
+- Сервер не валидирует reply_to (не проверяет, существует ли seq) — просто пробрасывает в MsgOutFrame.
+- Клиент решает, отображать ли (если исходное есть локально — показать, иначе — "Сообщение удалено").
+- Reply на reply разрешён (seq = reply-сообщение), UI показывает один уровень (без цепочки).
+- При E2E (future) reply_to — внутри payload (сервер не видит). Для MVP (enc:"none") — снаружи.
+
+### 4.7. Forward (пересылка сообщения)
+
+msg может содержать опциональное поле forwarded_from:
+
+{"type":"msg", ..., "payload":"текст", "forwarded_from":{"chat_id":"dm:alice:bob","from":"bob","seq":42}}
+
+- chat_id — исходный чат.
+- from — автор исходного сообщения.
+- seq — seq исходного (в исходном чате).
+- Сервер не валидирует forwarded_from (не проверяет, существует ли чат/seq) — просто пробрасывает в MsgOutFrame.
+- Клиент отображает блок «Переслано из <from>» над текстом (без тапа).
+- Forward reply-сообщения: reply_to НЕ переносится (forward — независимое).
+- Forward forward: forwarded_from = исходное (один уровень, без цепочки).
+- При E2E (future) forwarded_from — внутри payload (сервер не видит). Для MVP (enc:"none") — снаружи.
 
 ## 5. Подтверждения (ACK)
 
@@ -291,6 +325,7 @@ ref — опциональный объект с идентификаторам�
 15. Рестарт Redis. msg-буфер, seen, read_hwm теряются. seq продолжает расти из server_ts — коллизий с локальной историей нет. read_hwm восстанавливается при следующем read (в т.ч. при открытии чата, §6.1). Старые ✓✓ до этого момента могут отсутствовать — known limitation.
 16. Рестарт сервера (Redis жив). seq инициализируется из max(read_hwm.up_to, max_seq_в_msg_buffer) по чату; msg-буфер и read_hwm сохранены. Потерь нет.
 17. seq не плотный. Клиент не должен вычислять «следующий seq» или полагаться на seq+1. Только сравнение ≤/>.
+18. reply_to / forwarded_from — опциональные поля msg. Сервер не валидирует. Клиент отображает, если данные есть. Reply на reply / forward forward — один уровень (без цепочки).
 
 ## 12. Что НЕ делает сервер
 
@@ -303,6 +338,7 @@ ref — опциональный объект с идентификаторам�
 - Не поддерживает мультиустройство (одно соединение на client_id).
 - Не буферизует read как кадры (только read_hwm).
 - Не персистит read_hwm в MVP (Redis без AOF; known limitation).
+- Не валидирует reply_to / forwarded_from (пробрасывает).
 
 ## 13. Границы MVP и точки расширения
 
@@ -311,11 +347,12 @@ ref — опциональный объект с идентификаторам�
 | Группы | нет (chat_id/members заложены) | fan-out по members, read агрегат «все прочитали» |
 | Создание чатов/инвайты | нет (статический chats.json) | рантайм-membership, права |
 | E2E-шифрование | enc:"none" | enc:"aesgcm-v1", TOFU + X25519 |
-| Форматирование текста | нет (plaintext) | entities внутри payload (§16) |
-| Медиа | нет | E2E-blob на сервере + HTTP upload/download (§15) |
+| Форматирование текста | нет (plaintext) | entities внутри payload |
+| Медиа | нет | E2E-blob на сервере + HTTP upload/download |
+| Reply / Forward | да (§4.6, §4.7) | — |
 | Persistence read_hwm | Redis без AOF | ReadStore → SQLite/Redis+AOF |
 | Persistence seq | память + инициализация из Redis | то же (из server_ts) |
-| Rate limiting | в памяти сервера (§14) | при мультиинстансе — Redis/Lua |
+| Rate limiting | в памяти сервера | при мультиинстансе — Redis/Lua |
 | Мультиустройство | нет | несколько соединений на client_id, sync |
 | Push | нет | FCM/APNs |
 
