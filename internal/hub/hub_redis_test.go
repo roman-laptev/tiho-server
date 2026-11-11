@@ -84,6 +84,7 @@ func redisTestServer(t *testing.T) (*httptest.Server, *hub.Hub, string, string) 
 		Chats:     chatsRepo,
 		Seq:       seq.NewStore(),
 		Buffer:    buffer.NewRedisMsgBuffer(rdb, cfg.Buffer),
+		ReactionBuffer: buffer.NewRedisReactionBuffer(rdb, cfg.ReactionBuffer),
 		ReadStore: readstore.NewRedisReadStore(rdb),
 		RateLimit: rl,
 		Config:    cfg,

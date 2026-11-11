@@ -72,6 +72,7 @@ func testServer(t *testing.T) (*httptest.Server, *hub.Hub) {
 		Chats:     chatsRepo,
 		Seq:       seq.NewStore(),
 		Buffer:    buffer.NewNoopMsgBuffer(),
+		ReactionBuffer: buffer.NewNoopReactionBuffer(),
 		ReadStore: readstore.NewNoopReadStore(),
 		RateLimit: rl,
 		Config:    cfg,

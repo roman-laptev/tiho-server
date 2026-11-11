@@ -17,6 +17,7 @@ type Config struct {
 
 	Buffer    buffer.Limits    `json:"buffer"`
 	RateLimit ratelimit.Config `json:"rate_limit"`
+	ReactionBuffer buffer.ReactionLimits `json:"reaction_buffer"`
 }
 
 func Load() (*Config, error) {

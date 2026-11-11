@@ -10,6 +10,7 @@ type Config struct {
 	AckPerSec, AckBurst           float64
 	ReadPerSec, ReadBurst         float64
 	PresencePerSec, PresenceBurst float64
+	ReactionPerSec, ReactionBurst float64
 
 	PreAuthConnsPerMin    float64
 	PreAuthBurst          float64
@@ -97,6 +98,8 @@ func (l *Limiter) Allow(clientID, action string) bool {
 		rate, burst = l.cfg.ReadPerSec, l.cfg.ReadBurst
 	case "presence_query":
 		rate, burst = l.cfg.PresencePerSec, l.cfg.PresenceBurst
+	case "reaction":
+		rate, burst = l.cfg.ReactionPerSec, l.cfg.ReactionBurst
 	default:
 		return false
 	}

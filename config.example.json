@@ -6,14 +6,19 @@
   "buffer": {
     "TTL": 259200000000000,
     "MaxBytes": 5242880,
-    "MaxMsgs": 1000,
+    "MaxMsgs": 128,
     "GlobalMax": 524288000
+  },
+  "reaction_buffer": {
+    "TTL": 259200000000000,
+    "MaxMsgs": 32
   },
   "rate_limit": {
     "MsgPerSec": 10, "MsgBurst": 20,
     "AckPerSec": 20, "AckBurst": 50,
     "ReadPerSec": 5, "ReadBurst": 10,
     "PresencePerSec": 2, "PresenceBurst": 5,
+    "ReactionPerSec": 2, "ReactionBurst": 4,
     "PreAuthConnsPerMin": 20, "PreAuthBurst": 5,
     "MaxUnauthSocketsPerIP": 5,
     "MaxTotalConns": 10000,

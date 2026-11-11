@@ -46,6 +46,22 @@ type ReadFrame struct {
 	ReadTS int64  `json:"read_ts"`
 }
 
+type ReactionFrame struct {
+	Type   string  `json:"type"`
+	ChatID string  `json:"chat_id"`
+	Seq    int64   `json:"seq"`
+	Emoji  *string `json:"emoji"` // nil = убрать
+}
+
+type ReactionOutFrame struct {
+	Type     string  `json:"type"`
+	ChatID   string  `json:"chat_id"`
+	Seq      int64   `json:"seq"`
+	From     string  `json:"from"`
+	Emoji    *string `json:"emoji"`
+	ServerTS int64   `json:"server_ts"`
+}
+
 type PresenceQueryFrame struct {
 	Type     string `json:"type"`
 	ClientID string `json:"client_id"`

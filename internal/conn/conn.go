@@ -202,6 +202,17 @@ func (c *Conn) ReadLoop() {
 				continue
 			}
 			c.hub.OnRead(c, &f)
+		case "reaction":
+			var f protocol.ReactionFrame
+			if err := json.Unmarshal(data, &f); err != nil {
+				c.sendError(protocol.ErrBadRequest, nil, 0)
+				continue
+			}
+			if !c.hub.RateLimit().Allow(from, "reaction") {
+				c.sendError(protocol.ErrRateLimited, &protocol.Ref{ChatID: f.ChatID}, 0)
+				continue
+			}
+			c.hub.OnReaction(c, &f)
 		case "presence_query":
 			var f protocol.PresenceQueryFrame
 			if err := json.Unmarshal(data, &f); err != nil {

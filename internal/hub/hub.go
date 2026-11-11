@@ -26,14 +26,15 @@ type Conn interface {
 }
 
 type Deps struct {
-	Users     *auth.Users
-	Chats     *chats.Repo
-	Seq       *seq.Store
-	Buffer    buffer.MsgBuffer
-	ReadStore readstore.ReadStore
-	RateLimit *ratelimit.Limiter
-	Config    *config.Config
-	Logger    *logger.Logger
+	Users          *auth.Users
+	Chats          *chats.Repo
+	Seq            *seq.Store
+	Buffer         buffer.MsgBuffer
+	ReactionBuffer buffer.ReactionBuffer
+	ReadStore      readstore.ReadStore
+	RateLimit      *ratelimit.Limiter
+	Config         *config.Config
+	Logger         *logger.Logger
 }
 
 type Hub struct {
@@ -121,6 +122,7 @@ func (h *Hub) Auth(c Conn, f *protocol.AuthFrame) (string, bool, string) {
 
 	h.broadcastPresence(clientID, true, now)
 	h.drainBuffer(c, clientID)
+	h.drainReactions(c, clientID)
 	return clientID, true, ""
 }
 
@@ -136,6 +138,35 @@ func (h *Hub) drainBuffer(c Conn, clientID string) {
 	for _, frame := range frames {
 		h.deps.Logger.Log(clientID, "<", string(frame))
 		c.Send(frame)
+	}
+}
+
+func (h *Hub) drainReactions(c Conn, clientID string) {
+	if h.deps.ReactionBuffer == nil || !h.deps.ReactionBuffer.Available() {
+		return
+	}
+	states, err := h.deps.ReactionBuffer.Drain(c.Context(), clientID)
+	if err != nil {
+		log.Printf("drain reactions %s: %v", clientID, err)
+		return
+	}
+	for _, st := range states {
+		var emoji *string
+		if st.Emoji != "" {
+			s := st.Emoji
+			emoji = &s
+		}
+		out := protocol.ReactionOutFrame{
+			Type:     "reaction",
+			ChatID:   st.ChatID,
+			Seq:      st.Seq,
+			From:     st.From,
+			Emoji:    emoji,
+			ServerTS: time.Now().UnixMilli(),
+		}
+		b, _ := json.Marshal(out)
+		h.deps.Logger.Log(clientID, "<", string(b))
+		c.Send(b)
 	}
 }
 
@@ -313,6 +344,50 @@ func (h *Hub) OnRead(c Conn, f *protocol.ReadFrame) {
 		UpTo:   f.UpTo,
 		Status: status,
 	})
+}
+
+func (h *Hub) OnReaction(c Conn, f *protocol.ReactionFrame) {
+	from := c.ClientID()
+	now := time.Now().UnixMilli()
+
+	if !h.deps.Chats.IsMember(f.ChatID, from) {
+		h.sendError(c, protocol.ErrNotAMember, &protocol.Ref{ChatID: f.ChatID})
+		return
+	}
+	if f.Seq <= 0 {
+		h.sendError(c, protocol.ErrBadRequest, &protocol.Ref{ChatID: f.ChatID})
+		return
+	}
+
+	// emoji: nil = убрать. В буфере — "" (явное «убрано»).
+	emoji := ""
+	if f.Emoji != nil {
+		emoji = *f.Emoji
+		if len(emoji) > 16 {
+			h.sendError(c, protocol.ErrBadRequest, &protocol.Ref{ChatID: f.ChatID})
+			return
+		}
+	}
+
+	chat, _ := h.deps.Chats.Get(f.ChatID)
+	for _, m := range chat.Members {
+		if m == from {
+			continue
+		}
+		if h.deps.ReactionBuffer != nil && h.deps.ReactionBuffer.Available() {
+			_, _ = h.deps.ReactionBuffer.Put(c.Context(), m, f.ChatID, f.Seq, from, emoji, now)
+		}
+		if h.sendToClient(m, protocol.ReactionOutFrame{
+			Type:     "reaction",
+			ChatID:   f.ChatID,
+			Seq:      f.Seq,
+			From:     from,
+			Emoji:    f.Emoji,
+			ServerTS: now,
+		}) {
+			// online — доставлено
+		}
+	}
 }
 
 func (h *Hub) OnPresenceQuery(c Conn, f *protocol.PresenceQueryFrame) {

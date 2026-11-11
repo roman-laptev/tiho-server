@@ -195,6 +195,79 @@ msg может содержать опциональное поле forwarded_fr
 - Forward forward: forwarded_from = исходное (один уровень, без цепочки).
 - При E2E (future) forwarded_from — внутри payload (сервер не видит). Для MVP (enc:"none") — снаружи.
 
+### 4.8. Reaction (реакция на сообщение)
+
+Одна реакция на пользователя на сообщение (Telegram-стиль). Реакция — это
+состояние (не событие), поэтому хранится в буфере получателя с перезаписью
+(не LPUSH), и при реконнекте отдаётся отдельными кадрами `reaction`
+(не в auth_ok).
+
+#### 4.8.1. Клиент → сервер
+
+{"type":"reaction","chat_id":"dm:alice:bob","seq":42,"emoji":"👍"}
+{"type":"reaction","chat_id":"dm:alice:bob","seq":42,"emoji":null}   // убрать
+
+- from берётся из auth-сессии, не из кадра.
+- emoji — строка (эмодзи) или null (убрать).
+- Валидация: chat_id существует, отправитель в members, seq > 0,
+  emoji ≤ 16 символов (или null).
+- Rate limit: 2/сек, burst 4.
+
+#### 4.8.2. Сервер → получателям (broadcast, online)
+
+{"type":"reaction","chat_id":"dm:alice:bob","seq":42,"from":"alice","emoji":"👍","server_ts":...}
+{"type":"reaction","chat_id":"dm:alice:bob","seq":42,"from":"alice","emoji":null,"server_ts":...}
+
+- Шлётся всем участникам чата (кроме отправителя), кто online.
+- Если получатель offline — реакция кладётся в reaction_buffer получателя
+  (перезапись, TTL 72ч, MaxMsgs 32, FIFO).
+
+#### 4.8.3. Хранение (reaction_buffer)
+
+Ключ: reaction_buffer:{recipient} — hash, поле = "{chat_id}:{seq}:{user_id}",
+значение = emoji (строка) или "" (убрано).
+Порядок: reaction_buffer_order:{recipient} — sorted set, score = server_ts.
+TTL: 72ч (EXPIRE на оба ключа при каждом HSET).
+MaxMsgs: 32 на получателя (FIFO-вытеснение старейших при переполнении).
+
+«Убрать» (emoji:null) → HSET значения "" (явное состояние «убрано»),
+при drain → кадр reaction с emoji:null → клиент удаляет из Drift.
+Если после «убрать» снова поставить → перезапись "" → emoji.
+
+#### 4.8.4. Drain при реконнекте
+
+После auth_ok сервер вычитывает:
+1. msg_buffer:{B} — все msg (в порядке seq), клиент шлёт ack.
+2. reaction_buffer:{B} — все reaction (в порядке server_ts), клиент применяет.
+
+Порядок важен: сначала msg (клиент загрузил сообщения), потом reaction
+(клиент применяет реакции к уже загруженным).
+
+После drain — реакция удаляется из reaction_buffer (HDEL + ZREM).
+Клиент дедуплицирует по (chat_id, seq, user_id) — upsert.
+
+#### 4.8.5. Auth_ok
+
+auth_ok НЕ содержит reactions (A' — drain, не снимок).
+
+#### 4.8.6. Ошибки
+
+unknown_chat, not_a_member, bad_request (seq <= 0, emoji > 16),
+rate_limited.
+
+#### 4.8.7. Edge cases
+
+1. Реакция на сообщение, которого у получателя нет (не доставлено) —
+   клиент сохраняет реакцию, применит, когда сообщение появится (или
+   проигнорирует, если сообщение потеряно).
+2. Убрать реакцию, которой нет — HSET "" (идемпотентно), broadcast.
+3. Реакция на своё сообщение — разрешено.
+4. clearChatMessages (клиент) — удаляет Reactions для чата. Сервер
+   (reaction_buffer) не трогает (как read_hwm).
+5. Реакция от пользователя, который не в чате — not_a_member.
+6. Реакция offline-получателю — в reaction_buffer (TTL 72ч, MaxMsgs 32).
+   Если получатель offline > 72ч — реакция потеряна (known limitation).
+
 ## 5. Подтверждения (ACK)
 
 ### 5.1. B → сервер (после локального сохранения msg)
