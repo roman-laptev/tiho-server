@@ -224,6 +224,7 @@ func (h *Hub) OnMsg(c Conn, f *protocol.MsgFrame) {
 		ServerTS:      now,
 		ReplyTo:       f.ReplyTo,
 		ForwardedFrom: f.ForwardedFrom,
+		Media:         f.Media,
 	}
 	outBytes, _ := json.Marshal(out)
 

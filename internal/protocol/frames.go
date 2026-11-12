@@ -1,5 +1,8 @@
 package protocol
 
+import "encoding/json"
+
+
 const ProtoVersion = 1
 
 // ---- Клиент → сервер ----
@@ -31,6 +34,7 @@ type MsgFrame struct {
 	ClientTS      int64          `json:"client_ts"`
 	ReplyTo       *ReplyTo       `json:"reply_to,omitempty"`
 	ForwardedFrom *ForwardedFrom `json:"forwarded_from,omitempty"`
+	Media         json.RawMessage `json:"media,omitempty"`
 }
 
 type AckFrame struct {
@@ -136,6 +140,7 @@ type MsgOutFrame struct {
 	ServerTS      int64          `json:"server_ts"`
 	ReplyTo       *ReplyTo       `json:"reply_to,omitempty"`
 	ForwardedFrom *ForwardedFrom `json:"forwarded_from,omitempty"`
+	Media         json.RawMessage `json:"media,omitempty"`
 }
 
 type AckOutFrame struct {
