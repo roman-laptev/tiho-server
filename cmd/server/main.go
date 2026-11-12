@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/gorilla/websocket"
@@ -19,6 +20,7 @@ import (
 	"messenger/internal/conn"
 	"messenger/internal/hub"
 	"messenger/internal/logger"
+	"messenger/internal/media"
 	"messenger/internal/ratelimit"
 	"messenger/internal/readstore"
 	"messenger/internal/seq"
@@ -54,12 +56,31 @@ func main() {
 
 	var msgBuf buffer.MsgBuffer
 	var readStore readstore.ReadStore
+	var reactionBuf buffer.ReactionBuffer
 	if rdb != nil {
 		msgBuf = buffer.NewRedisMsgBuffer(rdb, cfg.Buffer)
 		readStore = readstore.NewRedisReadStore(rdb)
+		reactionBuf = buffer.NewRedisReactionBuffer(rdb, cfg.ReactionBuffer)
 	} else {
 		msgBuf = buffer.NewNoopMsgBuffer()
 		readStore = readstore.NewNoopReadStore()
+		reactionBuf = buffer.NewNoopReactionBuffer()
+	}
+
+	// Media: local FS или деградация.
+	var mediaStore media.BlobStore
+	var mediaOwners media.OwnerStore
+	if local, err := media.NewLocalBlobStore(cfg.Media.Root); err != nil {
+		log.Printf("media unavailable: %v (degraded mode)", err)
+		mediaStore = media.NewNoopBlobStore()
+		mediaOwners = media.NewNoopOwnerStore()
+	} else {
+		mediaStore = local
+		if rdb != nil {
+			mediaOwners = media.NewRedisOwnerStore(rdb, cfg.Media.TTLHours)
+		} else {
+			mediaOwners = media.NewNoopOwnerStore()
+		}
 	}
 
 	seqStore := seq.NewStore()
@@ -72,14 +93,15 @@ func main() {
 	rl := ratelimit.New(cfg.RateLimit)
 
 	h := hub.New(hub.Deps{
-		Users:     users,
-		Chats:     chatsRepo,
-		Seq:       seqStore,
-		Buffer:    msgBuf,
-		ReadStore: readStore,
-		RateLimit: rl,
-		Config:    cfg,
-		Logger:    logg,
+		Users:          users,
+		Chats:          chatsRepo,
+		Seq:            seqStore,
+		Buffer:         msgBuf,
+		ReactionBuffer: reactionBuf,
+		ReadStore:      readStore,
+		RateLimit:      rl,
+		Config:         cfg,
+		Logger:         logg,
 	})
 
 	upgrader := websocket.Upgrader{
@@ -100,6 +122,32 @@ func main() {
 		logg.Event("", "connection opened")
 		go c.WriteLoop()
 		c.ReadLoop()
+	})
+
+	// Media HTTP endpoints.
+	mh := &media.Handlers{
+		Store:  mediaStore,
+		Owners: mediaOwners,
+		Users:  users,
+		Chats:  chatsRepo,
+		Cfg:    cfg,
+	}
+	http.HandleFunc("/media", mh.Upload)
+	http.HandleFunc("/media/", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			mh.Check(w, r)
+		case http.MethodGet:
+			mh.Download(w, r)
+		case http.MethodPost:
+			if strings.HasSuffix(r.URL.Path, "/touch") {
+				mh.Touch(w, r)
+			} else {
+				http.NotFound(w, r)
+			}
+		default:
+			http.NotFound(w, r)
+		}
 	})
 
 	srv := &http.Server{Addr: cfg.ListenAddr}
