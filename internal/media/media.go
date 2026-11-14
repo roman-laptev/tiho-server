@@ -39,10 +39,15 @@ func NewLocalBlobStore(root string) (*LocalBlobStore, error) {
 func (s *LocalBlobStore) Available() bool { return true }
 
 func (s *LocalBlobStore) path(sha256 string) string {
+	return blobPath(s.root, sha256)
+}
+
+// blobPath — путь к blob'у по sha256 (та же иерархия, что в LocalBlobStore).
+func blobPath(root, sha256 string) string {
 	if len(sha256) < 4 {
-		return filepath.Join(s.root, sha256)
+		return filepath.Join(root, sha256)
 	}
-	return filepath.Join(s.root, sha256[:2], sha256[2:4], sha256)
+	return filepath.Join(root, sha256[:2], sha256[2:4], sha256)
 }
 
 func (s *LocalBlobStore) Put(ctx context.Context, sha256 string, data []byte) error {

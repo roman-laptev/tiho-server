@@ -21,7 +21,7 @@
     "ReactionPerSec": 2, "ReactionBurst": 4,
     "PreAuthConnsPerMin": 20, "PreAuthBurst": 5,
     "MaxUnauthSocketsPerIP": 5,
-    "MaxTotalConns": 10000,
+    "MaxTotalConns": 1024,
     "MaxFrameBytes": 131072
   },
   "media": {
@@ -29,6 +29,7 @@
     "ttl_hours": 72,
     "max_file_size_mb": 64,
     "quota_mb": 128,
-    "rate_per_min": 8
+    "rate_per_min": 8,
+    "cleanup_interval_min": 60
   }
 }

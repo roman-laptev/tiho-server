@@ -1,0 +1,182 @@
+package media
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+// BlobMeta — метаданные blob'а, хранящиеся на диске рядом с файлом.
+// Это ИСТОЧНИК ИСТИНЫ: Redis — лишь кэш. При потере Redis (рестарт без
+// persistence, вытеснение, истечение TTL) доступ и учёт квоты восстанавливаются
+// из .meta-файлов.
+type BlobMeta struct {
+	Owner   string   `json:"owner"`
+	Size    int64    `json:"size"`
+	Chats   []string `json:"chats"`
+	Created int64    `json:"created"` // unix ms
+}
+
+// MetaStore — хранилище метаданных blob'ов на диске.
+type MetaStore interface {
+	// Get читает метаданные; ok=false, если файла нет.
+	Get(sha256 string) (BlobMeta, bool, error)
+	// Put атомарно записывает метаданные (tmp + rename).
+	Put(sha256 string, m BlobMeta) error
+	// SetOwnerIfAbsent атомарно назначает владельца, если его ещё нет.
+	// Возвращает true, если владелец назначен этим вызовом.
+	SetOwnerIfAbsent(sha256, clientID string, size int64) (bool, error)
+	// AddChat добавляет чат в список (идемпотентно).
+	AddChat(sha256, chatID string) error
+	// Delete удаляет метаданные.
+	Delete(sha256 string) error
+	// List обходит все метаданные (для reconcile квоты).
+	List() (map[string]BlobMeta, error)
+}
+
+// DiskMetaStore — реализация на файловой системе: root/ab/cd/<sha>.meta.
+type DiskMetaStore struct {
+	root string
+	mu   sync.Mutex // сериализует read-modify-write одного процесса
+}
+
+func NewDiskMetaStore(root string) *DiskMetaStore {
+	return &DiskMetaStore{root: root}
+}
+
+func metaPath(root, sha string) string {
+	return blobPath(root, sha) + ".meta"
+}
+
+func (s *DiskMetaStore) Get(sha256 string) (BlobMeta, bool, error) {
+	b, err := os.ReadFile(metaPath(s.root, sha256))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return BlobMeta{}, false, nil
+		}
+		return BlobMeta{}, false, err
+	}
+	var m BlobMeta
+	if err := json.Unmarshal(b, &m); err != nil {
+		return BlobMeta{}, false, err
+	}
+	return m, true, nil
+}
+
+func (s *DiskMetaStore) Put(sha256 string, m BlobMeta) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.putLocked(sha256, m)
+}
+
+func (s *DiskMetaStore) putLocked(sha256 string, m BlobMeta) error {
+	p := metaPath(s.root, sha256)
+	if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+		return err
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, b, 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+func (s *DiskMetaStore) SetOwnerIfAbsent(sha256, clientID string, size int64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok, err := s.Get(sha256)
+	if err != nil {
+		return false, err
+	}
+	if ok && m.Owner != "" {
+		return false, nil // владелец уже есть
+	}
+	m.Owner = clientID
+	if m.Size == 0 {
+		m.Size = size
+	}
+	if m.Created == 0 {
+		m.Created = time.Now().UnixMilli()
+	}
+	if err := s.putLocked(sha256, m); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *DiskMetaStore) AddChat(sha256, chatID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok, err := s.Get(sha256)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		m.Created = time.Now().UnixMilli()
+	}
+	for _, c := range m.Chats {
+		if c == chatID {
+			return nil // уже есть
+		}
+	}
+	m.Chats = append(m.Chats, chatID)
+	return s.putLocked(sha256, m)
+}
+
+func (s *DiskMetaStore) Delete(sha256 string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := os.Remove(metaPath(s.root, sha256))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func (s *DiskMetaStore) List() (map[string]BlobMeta, error) {
+	out := map[string]BlobMeta{}
+	err := filepath.WalkDir(s.root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if filepath.Ext(path) != ".meta" {
+			return nil
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		var m BlobMeta
+		if err := json.Unmarshal(b, &m); err != nil {
+			return nil
+		}
+		sha := filepath.Base(path)
+		sha = sha[:len(sha)-len(".meta")]
+		out[sha] = m
+		return nil
+	})
+	return out, err
+}
+
+// NoopMetaStore — деградация (media.root недоступен).
+type NoopMetaStore struct{}
+
+func NewNoopMetaStore() *NoopMetaStore { return &NoopMetaStore{} }
+
+func (n *NoopMetaStore) Get(sha256 string) (BlobMeta, bool, error) {
+	return BlobMeta{}, false, nil
+}
+func (n *NoopMetaStore) Put(sha256 string, m BlobMeta) error { return nil }
+func (n *NoopMetaStore) SetOwnerIfAbsent(sha256, clientID string, size int64) (bool, error) {
+	return false, nil
+}
+func (n *NoopMetaStore) AddChat(sha256, chatID string) error { return nil }
+func (n *NoopMetaStore) Delete(sha256 string) error          { return nil }
+func (n *NoopMetaStore) List() (map[string]BlobMeta, error)  { return map[string]BlobMeta{}, nil }

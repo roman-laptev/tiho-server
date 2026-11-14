@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/gorilla/websocket"
 
@@ -21,6 +22,7 @@ import (
 	"messenger/internal/hub"
 	"messenger/internal/logger"
 	"messenger/internal/media"
+	"messenger/internal/protocol"
 	"messenger/internal/ratelimit"
 	"messenger/internal/readstore"
 	"messenger/internal/seq"
@@ -70,17 +72,39 @@ func main() {
 	// Media: local FS или деградация.
 	var mediaStore media.BlobStore
 	var mediaOwners media.OwnerStore
+	var mediaAccess media.AccessStore
+	var mediaMeta media.MetaStore
+	var mediaQuota media.QuotaStore
 	if local, err := media.NewLocalBlobStore(cfg.Media.Root); err != nil {
 		log.Printf("media unavailable: %v (degraded mode)", err)
 		mediaStore = media.NewNoopBlobStore()
 		mediaOwners = media.NewNoopOwnerStore()
+		mediaAccess = media.NewNoopAccessStore()
+		mediaMeta = media.NewNoopMetaStore()
+		mediaQuota = media.NewNoopQuotaStore()
 	} else {
 		mediaStore = local
+		// Метаданные на диске — источник истины (переживают потерю Redis).
+		mediaMeta = media.NewDiskMetaStore(cfg.Media.Root)
 		if rdb != nil {
 			mediaOwners = media.NewRedisOwnerStore(rdb, cfg.Media.TTLHours)
+			mediaAccess = media.NewRedisAccessStore(rdb, cfg.Media.TTLHours)
+			mediaQuota = media.NewRedisQuotaStore(rdb)
 		} else {
 			mediaOwners = media.NewNoopOwnerStore()
+			mediaAccess = media.NewNoopAccessStore()
+			mediaQuota = media.NewNoopQuotaStore()
 		}
+	}
+
+	// Фоновая очистка blob'ов по TTL (по mtime файла).
+	cleanerCtx, cleanerCancel := context.WithCancel(context.Background())
+	defer cleanerCancel()
+	if mediaStore.Available() {
+		cleaner := media.NewCleaner(mediaStore, cfg.Media.Root,
+			cfg.Media.TTLHours, cfg.Media.CleanupIntervalMin,
+			mediaOwners, mediaAccess, mediaMeta, mediaQuota)
+		go cleaner.Run(cleanerCtx)
 	}
 
 	seqStore := seq.NewStore()
@@ -102,6 +126,8 @@ func main() {
 		RateLimit:      rl,
 		Config:         cfg,
 		Logger:         logg,
+		MediaAccess:    mediaAccess,
+		MediaMeta:      mediaMeta,
 	})
 
 	upgrader := websocket.Upgrader{
@@ -118,7 +144,20 @@ func main() {
 		if err != nil {
 			return
 		}
-		c := conn.New(ws, h, cfg)
+
+		// Глобальный лимит соединений: если превышен — закрываем с кодом 1013
+		// (Try Again Later), чтобы клиент ушёл в бэкофф и повторил позже.
+		if !rl.AllowTotalConn() {
+			_ = ws.WriteControl(websocket.CloseMessage,
+				websocket.FormatCloseMessage(protocol.CloseTryAgainLater, "server busy"),
+				time.Now().Add(time.Second))
+			_ = ws.Close()
+			logg.Event("", "connection rejected: total limit")
+			return
+		}
+		defer rl.ReleaseTotalConn()
+
+		c := conn.New(ws, h, cfg, ip)
 		logg.Event("", "connection opened")
 		go c.WriteLoop()
 		c.ReadLoop()
@@ -128,6 +167,10 @@ func main() {
 	mh := &media.Handlers{
 		Store:  mediaStore,
 		Owners: mediaOwners,
+		Access: mediaAccess,
+		Meta:   mediaMeta,
+		Quota:  mediaQuota,
+		RL:     rl,
 		Users:  users,
 		Chats:  chatsRepo,
 		Cfg:    cfg,
@@ -162,6 +205,7 @@ func main() {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
 	log.Println("shutting down...")
+	cleanerCancel()
 	h.Shutdown()
 	_ = srv.Shutdown(context.Background())
 }

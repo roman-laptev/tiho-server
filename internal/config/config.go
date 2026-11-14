@@ -9,11 +9,12 @@ import (
 )
 
 type MediaConfig struct {
-	Root         string `json:"root"`
-	TTLHours     int    `json:"ttl_hours"`
-	MaxFileSizeMB int   `json:"max_file_size_mb"`
-	QuotaMB      int    `json:"quota_mb"`
-	RatePerMin   int    `json:"rate_per_min"`
+	Root               string `json:"root"`
+	TTLHours           int    `json:"ttl_hours"`
+	MaxFileSizeMB      int    `json:"max_file_size_mb"`
+	QuotaMB            int    `json:"quota_mb"`
+	RatePerMin         int    `json:"rate_per_min"`
+	CleanupIntervalMin int    `json:"cleanup_interval_min"`
 }
 
 type Config struct {
@@ -54,6 +55,25 @@ func Load() (*Config, error) {
 	}
 	if c.Media.RatePerMin <= 0 {
 		c.Media.RatePerMin = 8
+	}
+	// Интервал фоновой очистки blob'ов по TTL (по умолчанию — раз в час).
+	if c.Media.CleanupIntervalMin <= 0 {
+		c.Media.CleanupIntervalMin = 60
+	}
+	// Лимит загрузок медиа: media.rate_per_min → token bucket (burst = rate).
+	if c.RateLimit.MediaPerMin <= 0 {
+		c.RateLimit.MediaPerMin = float64(c.Media.RatePerMin)
+	}
+	if c.RateLimit.MediaBurst <= 0 {
+		c.RateLimit.MediaBurst = c.RateLimit.MediaPerMin
+	}
+	// дефолт RateLimit: без него AllowTotalConns всегда отклонял бы соединения.
+	if c.RateLimit.MaxTotalConns <= 0 {
+		c.RateLimit.MaxTotalConns = 1024
+	}
+	// дефолт размера кадра: SetReadLimit(0) означал бы «без лимита».
+	if c.RateLimit.MaxFrameBytes <= 0 {
+		c.RateLimit.MaxFrameBytes = 128 * 1024
 	}
 	return &c, nil
 }

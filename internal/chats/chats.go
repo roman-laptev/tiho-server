@@ -39,6 +39,15 @@ func (r *Repo) Get(chatID string) (Chat, bool) {
 	return c, ok
 }
 
+// All возвращает все чаты (для инициализации seq при старте сервера).
+func (r *Repo) All() []Chat {
+	out := make([]Chat, 0, len(r.byID))
+	for _, c := range r.byID {
+		out = append(out, c)
+	}
+	return out
+}
+
 func (r *Repo) ChatsFor(clientID string) []string {
 	return r.byUser[clientID]
 }

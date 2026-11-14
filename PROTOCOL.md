@@ -115,7 +115,7 @@ reason: invalid_token, proto_version_unsupported. После auth_err — зак
 - from берётся из auth-сессии, не из кадра.
 - client_msg_id — UUIDv4, генерирует клиент. Дедупликация при реконнекте.
 - enc — задел под E2E: сейчас "none", позже "aesgcm-v1".
-- payload — строка. Лимит MAX_MSG_BYTES = 64 KB.
+- payload — строка. Лимит MAX_MSG_BYTES = 16 KB.
 - chat_id должен существовать и содержать отправителя — иначе unknown_chat / not_a_member.
 - reply_to / forwarded_from — опциональные, сервер не валидирует (пробрасывает).
 
@@ -357,7 +357,7 @@ ref — опциональный объект с идентификаторам�
 | not_a_member | отправитель не в members |
 | unknown_recipient | получатель не существует (для будущих групп) |
 | buffer_full | буфер получателя переполнен (для msg — отклоняем новое) |
-| msg_too_large | payload > 64 KB |
+| msg_too_large | payload > 16 KB |
 | bad_request | невалидный JSON / нет полей / up_to <= 0 |
 | rate_limited | слишком много кадров (опционально) |
 
@@ -451,10 +451,10 @@ Post-auth (по client_id):
 Глобальные:
 | Лимит | Значение | При превышении |
 |---|---|---|
-| Всего соединений | 10 000 | Отказ новым (1013 / 4500) |
-| Размер любого JSON-кадра | 128 KB | Закрытие 4500 (или error bad_request) |
+| Всего соединений | 1024 | Отказ новым (1013 / 4500) |
+| Размер любого JSON-кадра | 128 KB | Закрытие 1009 (message too big) |
 | Суммарный объём msg_buffer | 500 MB | error buffer_full_global для offline; online работают |
-| Размер payload | 64 KB | msg_too_large |
+| Размер payload | 16 KB | msg_too_large |
 
 Формат error rate_limited:
 {"type":"error","code":"rate_limited","ref":{...},"retry_after_ms":1200,"message":"..."}

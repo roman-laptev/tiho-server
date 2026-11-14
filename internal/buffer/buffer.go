@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -16,13 +17,28 @@ type Limits struct {
 	GlobalMax int64
 }
 
+// PushResult — причина отказа при Push.
+type PushResult int
+
+const (
+	// PushOK — сообщение положено в буфер.
+	PushOK PushResult = iota
+	// PushFullRecipient — переполнен буфер получателя (MaxMsgs/MaxBytes).
+	PushFullRecipient
+	// PushFullGlobal — превышен глобальный лимит (GlobalMax).
+	PushFullGlobal
+)
+
 type MsgBuffer interface {
 	Available() bool
-	Push(ctx context.Context, recipient string, seq int64, frame []byte) (bool, error)
+	Push(ctx context.Context, recipient string, seq int64, frame []byte) (PushResult, error)
 	Drain(ctx context.Context, recipient string) ([][]byte, error)
 	Remove(ctx context.Context, recipient, chatID string, seq int64) error
 	Seen(ctx context.Context, sender, clientMsgID string) (int64, bool)
 	MarkSeen(ctx context.Context, sender, clientMsgID string, seq int64) error
+	// MaxSeq возвращает максимальный seq в буфере получателя (0, если пусто).
+	// Нужен для инициализации seq-счётчиков при старте сервера.
+	MaxSeq(ctx context.Context, recipient string) (int64, error)
 }
 
 type RedisMsgBuffer struct {
@@ -38,6 +54,11 @@ func (b *RedisMsgBuffer) Available() bool { return b.rdb != nil }
 
 func bufKey(recipient string) string   { return "msg_buffer:" + recipient }
 func orderKey(recipient string) string { return "msg_buffer_order:" + recipient }
+func bytesKey(recipient string) string { return "msg_buffer_bytes:" + recipient }
+
+// globalBytesKey — счётчик суммарного объёма всех буферов (для GlobalMax).
+const globalBytesKey = "msg_buffer_bytes:__global__"
+
 func seenKey(sender, clientMsgID string) string {
 	return "seen:" + sender + ":" + clientMsgID
 }
@@ -45,23 +66,54 @@ func seenKey(sender, clientMsgID string) string {
 // Push кладёт сообщение в буфер получателя.
 // Хранение: hash msg_buffer:{recipient} seq -> frame, sorted set msg_buffer_order:{recipient} seq.
 // TTL на оба ключа. При переполнении (MaxMsgs) FIFO-вытеснение старейших.
-func (b *RedisMsgBuffer) Push(ctx context.Context, recipient string, seq int64, frame []byte) (bool, error) {
+//
+// Лимиты по объёму (MaxBytes на получателя, GlobalMax суммарно) проверяются
+// через инкрементальные счётчики msg_buffer_bytes:{recipient} и
+// msg_buffer_bytes:__global__ — без пересчёта всего буфера на каждый Push.
+func (b *RedisMsgBuffer) Push(ctx context.Context, recipient string, seq int64, frame []byte) (PushResult, error) {
 	if b.rdb == nil {
-		return false, nil
+		return PushOK, nil
 	}
-	hk, ok := bufKey(recipient), orderKey(recipient)
+	hk, ok, bk := bufKey(recipient), orderKey(recipient), bytesKey(recipient)
+	size := int64(len(frame))
+
+	// Проверка лимитов по объёму до записи.
+	if b.limits.MaxBytes > 0 {
+		cur, err := b.rdb.Get(ctx, bk).Int64()
+		if err != nil && err != redis.Nil {
+			log.Printf("PUSH ERR get bytes recipient=%s err=%v", recipient, err)
+			return PushOK, err
+		}
+		if cur+size > b.limits.MaxBytes {
+			return PushFullRecipient, nil
+		}
+	}
+	if b.limits.GlobalMax > 0 {
+		cur, err := b.rdb.Get(ctx, globalBytesKey).Int64()
+		if err != nil && err != redis.Nil {
+			log.Printf("PUSH ERR get global bytes err=%v", err)
+			return PushOK, err
+		}
+		if cur+size > b.limits.GlobalMax {
+			return PushFullGlobal, nil
+		}
+	}
 
 	if err := b.rdb.HSet(ctx, hk, seq, frame).Err(); err != nil {
 		log.Printf("PUSH ERR hset recipient=%s seq=%d err=%v", recipient, seq, err)
-		return false, err
+		return PushOK, err
 	}
 	if err := b.rdb.ZAdd(ctx, ok, redis.Z{Score: float64(seq), Member: seq}).Err(); err != nil {
 		log.Printf("PUSH ERR zadd recipient=%s seq=%d err=%v", recipient, seq, err)
-		return false, err
+		return PushOK, err
 	}
+	// Увеличиваем счётчики объёма.
+	b.rdb.IncrBy(ctx, bk, size)
+	b.rdb.IncrBy(ctx, globalBytesKey, size)
 	if b.limits.TTL > 0 {
 		b.rdb.Expire(ctx, hk, b.limits.TTL)
 		b.rdb.Expire(ctx, ok, b.limits.TTL)
+		b.rdb.Expire(ctx, bk, b.limits.TTL)
 	}
 
 	if b.limits.MaxMsgs > 0 {
@@ -70,6 +122,8 @@ func (b *RedisMsgBuffer) Push(ctx context.Context, recipient string, seq int64, 
 			excess := int(n) - b.limits.MaxMsgs
 			oldest, err := b.rdb.ZRange(ctx, ok, 0, int64(excess-1)).Result()
 			if err == nil && len(oldest) > 0 {
+				// Перед удалением вычитаем объём вытесняемых кадров из счётчиков.
+				b.subtractBytes(ctx, recipient, hk, oldest)
 				members := make([]interface{}, len(oldest))
 				for i, s := range oldest {
 					members[i] = s
@@ -80,7 +134,32 @@ func (b *RedisMsgBuffer) Push(ctx context.Context, recipient string, seq int64, 
 		}
 	}
 
-	return true, nil
+	return PushOK, nil
+}
+
+// subtractBytes вычитает объём указанных seq из счётчиков получателя и глобального.
+func (b *RedisMsgBuffer) subtractBytes(ctx context.Context, recipient, hk string, seqs []string) {
+	if len(seqs) == 0 {
+		return
+	}
+	vals, err := b.rdb.HMGet(ctx, hk, seqs...).Result()
+	if err != nil {
+		return
+	}
+	var total int64
+	for _, v := range vals {
+		switch s := v.(type) {
+		case string:
+			total += int64(len(s))
+		case []byte:
+			total += int64(len(s))
+		}
+	}
+	if total == 0 {
+		return
+	}
+	b.rdb.DecrBy(ctx, bytesKey(recipient), total)
+	b.rdb.DecrBy(ctx, globalBytesKey, total)
 }
 
 // Drain вычитывает буфер получателя по возрастанию seq и НЕ удаляет.
@@ -125,10 +204,29 @@ func (b *RedisMsgBuffer) Remove(ctx context.Context, recipient, chatID string, s
 		return nil
 	}
 	hk, ok := bufKey(recipient), orderKey(recipient)
-	if err := b.rdb.HDel(ctx, hk, fmt.Sprintf("%d", seq)).Err(); err != nil {
+	field := fmt.Sprintf("%d", seq)
+	// Вычитаем объём удаляемого кадра из счётчиков (если он был в буфере).
+	b.subtractBytes(ctx, recipient, hk, []string{field})
+	if err := b.rdb.HDel(ctx, hk, field).Err(); err != nil {
 		return err
 	}
 	return b.rdb.ZRem(ctx, ok, seq).Err()
+}
+
+// MaxSeq возвращает максимальный seq в буфере получателя (0, если пусто).
+// В Redis это последний элемент sorted set msg_buffer_order:{recipient}.
+func (b *RedisMsgBuffer) MaxSeq(ctx context.Context, recipient string) (int64, error) {
+	if b.rdb == nil {
+		return 0, nil
+	}
+	vals, err := b.rdb.ZRange(ctx, orderKey(recipient), -1, -1).Result()
+	if err != nil {
+		return 0, err
+	}
+	if len(vals) == 0 {
+		return 0, nil
+	}
+	return strconv.ParseInt(vals[0], 10, 64)
 }
 
 // Seen проверяет, видел ли сервер client_msg_id от sender (дедуп).
@@ -169,8 +267,8 @@ func NewNoopMsgBuffer() *NoopMsgBuffer { return &NoopMsgBuffer{} }
 
 func (n *NoopMsgBuffer) Available() bool { return false }
 
-func (n *NoopMsgBuffer) Push(ctx context.Context, recipient string, seq int64, frame []byte) (bool, error) {
-	return false, nil
+func (n *NoopMsgBuffer) Push(ctx context.Context, recipient string, seq int64, frame []byte) (PushResult, error) {
+	return PushOK, nil
 }
 
 func (n *NoopMsgBuffer) Drain(ctx context.Context, recipient string) ([][]byte, error) {
@@ -187,4 +285,8 @@ func (n *NoopMsgBuffer) Seen(ctx context.Context, sender, clientMsgID string) (i
 
 func (n *NoopMsgBuffer) MarkSeen(ctx context.Context, sender, clientMsgID string, seq int64) error {
 	return nil
+}
+
+func (n *NoopMsgBuffer) MaxSeq(ctx context.Context, recipient string) (int64, error) {
+	return 0, nil
 }

@@ -12,11 +12,15 @@ import (
 	"messenger/internal/chats"
 	"messenger/internal/config"
 	"messenger/internal/logger"
+	"messenger/internal/media"
 	"messenger/internal/protocol"
 	"messenger/internal/ratelimit"
 	"messenger/internal/readstore"
 	"messenger/internal/seq"
 )
+
+// maxMsgBytes — максимальный размер payload одного сообщения (16 KB).
+const maxMsgBytes = 16 * 1024
 
 type Conn interface {
 	Send(frame []byte) bool
@@ -35,6 +39,12 @@ type Deps struct {
 	RateLimit      *ratelimit.Limiter
 	Config         *config.Config
 	Logger         *logger.Logger
+	// MediaAccess — индекс «blob → чаты» для проверки прав на скачивание.
+	// Может быть nil (media отключено).
+	MediaAccess media.AccessStore
+	// MediaMeta — метаданные blob'ов на диске (источник истины).
+	// Может быть nil (media отключено).
+	MediaMeta media.MetaStore
 }
 
 type Hub struct {
@@ -183,7 +193,7 @@ func (h *Hub) OnMsg(c Conn, f *protocol.MsgFrame) {
 		h.sendError(c, protocol.ErrNotAMember, &protocol.Ref{ChatID: f.ChatID, ClientMsgID: f.ClientMsgID})
 		return
 	}
-	if len(f.Payload) > 64*1024 {
+	if len(f.Payload) > maxMsgBytes {
 		h.sendError(c, protocol.ErrMsgTooLarge, &protocol.Ref{ChatID: f.ChatID, ClientMsgID: f.ClientMsgID})
 		return
 	}
@@ -228,32 +238,52 @@ func (h *Hub) OnMsg(c Conn, f *protocol.MsgFrame) {
 	}
 	outBytes, _ := json.Marshal(out)
 
+	// Если в сообщении есть медиа — регистрируем blob в индексе доступа
+	// (media_chats:{sha} += chat_id). Blob хранится один раз, чатов может быть много.
+	if len(f.Media) > 0 {
+		var m struct {
+			MediaID string `json:"media_id"`
+		}
+		if err := json.Unmarshal(f.Media, &m); err == nil && m.MediaID != "" {
+			// Redis-кэш.
+			if h.deps.MediaAccess != nil {
+				if err := h.deps.MediaAccess.AddChat(c.Context(), m.MediaID, f.ChatID); err != nil {
+					log.Printf("media access add %s -> %s: %v", m.MediaID, f.ChatID, err)
+				}
+			}
+			// Источник истины на диске (.meta).
+			if h.deps.MediaMeta != nil {
+				if err := h.deps.MediaMeta.AddChat(m.MediaID, f.ChatID); err != nil {
+					log.Printf("media meta add %s -> %s: %v", m.MediaID, f.ChatID, err)
+				}
+			}
+		}
+	}
+
 	recipients := make([]protocol.Recipient, 0, len(chat.Members)-1)
 	for _, r := range chat.Members {
 		if r == from {
 			continue
 		}
 		status := "queued"
+		var code string
 		if h.deps.Buffer.Available() {
-			pushed, err := h.deps.Buffer.Push(c.Context(), r, seq, outBytes)
-			if err != nil || !pushed {
-				status = "error"
+			res, err := h.deps.Buffer.Push(c.Context(), r, seq, outBytes)
+			switch {
+			case err != nil:
+				status, code = "error", protocol.ErrBufferFull
+			case res == buffer.PushFullGlobal:
+				status, code = "error", protocol.ErrBufferFullGlobal
+			case res == buffer.PushFullRecipient:
+				status, code = "error", protocol.ErrBufferFull
 			}
 		} else {
-			status = "error"
+			status, code = "error", protocol.ErrBufferUnavailable
 		}
 		if h.sendToClient(r, out) {
-			status = "delivered"
+			status, code = "delivered", ""
 		}
-		rec := protocol.Recipient{ClientID: r, Status: status}
-		if status == "error" {
-			if h.deps.Buffer.Available() {
-				rec.Code = protocol.ErrBufferFull
-			} else {
-				rec.Code = protocol.ErrBufferUnavailable
-			}
-		}
-		recipients = append(recipients, rec)
+		recipients = append(recipients, protocol.Recipient{ClientID: r, Status: status, Code: code})
 	}
 
 	h.sendToConn(c, protocol.MsgResultFrame{

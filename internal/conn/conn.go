@@ -18,13 +18,15 @@ const (
 	pongWait   = 60 * time.Second
 	pingPeriod = 30 * time.Second
 	authWait   = 10 * time.Second
-	maxFrame   = 128 * 1024
+	// defaultMaxFrame — дефолтный лимит размера кадра, если в конфиге не задан.
+	defaultMaxFrame = 128 * 1024
 )
 
 type Conn struct {
 	ws  *websocket.Conn
 	hub *hub.Hub
 	cfg *config.Config
+	ip  string // IP клиента (для лимита неаутентифицированных сокетов)
 
 	mu       sync.Mutex
 	clientID string
@@ -32,11 +34,12 @@ type Conn struct {
 	sendCh   chan []byte
 }
 
-func New(ws *websocket.Conn, h *hub.Hub, cfg *config.Config) *Conn {
+func New(ws *websocket.Conn, h *hub.Hub, cfg *config.Config, ip string) *Conn {
 	return &Conn{
 		ws:     ws,
 		hub:    h,
 		cfg:    cfg,
+		ip:     ip,
 		sendCh: make(chan []byte, 64),
 	}
 }
@@ -110,6 +113,22 @@ func (c *Conn) WriteLoop() {
 }
 
 func (c *Conn) ReadLoop() {
+	// Лимит одновременных неаутентифицированных сокетов на IP.
+	// Слот занимается до auth и освобождается при успешной аутентификации
+	// (или при закрытии соединения).
+	if !c.hub.RateLimit().AllowUnauthSocket(c.ip) {
+		c.CloseWith(protocol.CloseAuthTimeout)
+		return
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			c.hub.RateLimit().ReleaseUnauthSocket(c.ip)
+		}
+	}
+	defer release()
+
 	defer func() {
 		if id := c.ClientID(); id != "" {
 			c.hub.OnDisconnect(c, id)
@@ -117,7 +136,13 @@ func (c *Conn) ReadLoop() {
 		_ = c.ws.Close()
 	}()
 
-	c.ws.SetReadLimit(int64(maxFrame))
+	// Лимит размера кадра берём из конфига; при <= 0 — дефолт.
+	// Важно: SetReadLimit(0) в gorilla означает «без лимита» (DoS-вектор).
+	frameLimit := c.cfg.RateLimit.MaxFrameBytes
+	if frameLimit <= 0 {
+		frameLimit = defaultMaxFrame
+	}
+	c.ws.SetReadLimit(int64(frameLimit))
 	_ = c.ws.SetReadDeadline(time.Now().Add(authWait))
 
 	authed := false
@@ -152,6 +177,8 @@ func (c *Conn) ReadLoop() {
 		}
 		c.SetClientID(id)
 		authed = true
+		// Сокет аутентифицирован — больше не считается «неаутентифицированным».
+		release()
 		_ = c.ws.SetReadDeadline(time.Now().Add(pongWait))
 	}
 

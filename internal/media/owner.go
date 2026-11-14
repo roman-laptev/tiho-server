@@ -12,6 +12,8 @@ type OwnerStore interface {
 	SetIfAbsent(sha256, clientID string) (bool, error)
 	GetOwner(sha256 string) (string, error)
 	Touch(sha256, clientID string) (bool, error)
+	// Delete удаляет запись владельца (при очистке blob'а по TTL).
+	Delete(sha256 string) error
 }
 
 func ownerKey(sha string) string { return "media_owner:" + sha }
@@ -47,6 +49,10 @@ func (s *RedisOwnerStore) Touch(sha256, clientID string) (bool, error) {
 	return ok, err
 }
 
+func (s *RedisOwnerStore) Delete(sha256 string) error {
+	return s.rdb.Del(context.Background(), ownerKey(sha256)).Err()
+}
+
 // NoopOwnerStore — деградация.
 type NoopOwnerStore struct{}
 
@@ -61,5 +67,7 @@ func (n *NoopOwnerStore) GetOwner(sha256 string) (string, error) { return "", ni
 func (n *NoopOwnerStore) Touch(sha256, clientID string) (bool, error) {
 	return false, nil
 }
+
+func (n *NoopOwnerStore) Delete(sha256 string) error { return nil }
 
 var _ = strconv.FormatInt

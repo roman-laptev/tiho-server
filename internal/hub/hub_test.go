@@ -1,6 +1,7 @@
 package hub_test
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"messenger/internal/conn"
 	"messenger/internal/hub"
 	"messenger/internal/logger"
+	"messenger/internal/protocol"
 	"messenger/internal/ratelimit"
 	"messenger/internal/readstore"
 	"messenger/internal/seq"
@@ -86,7 +88,7 @@ func testServer(t *testing.T) (*httptest.Server, *hub.Hub) {
 		if err != nil {
 			return
 		}
-		c := conn.New(ws, h, cfg)
+		c := conn.New(ws, h, cfg, "127.0.0.1")
 		go c.WriteLoop()
 		c.ReadLoop()
 	})
@@ -391,4 +393,333 @@ func mustDial(t *testing.T, baseURL string) *testclient.Client {
 		t.Fatalf("dial: %v", err)
 	}
 	return c
+}
+
+// TestTotalConnLimit проверяет глобальный лимит соединений:
+// при MaxTotalConns=1 второе соединение закрывается с кодом 1013.
+func TestTotalConnLimit(t *testing.T) {
+	users, err := auth.LoadUsers(writeTempFile(t, "users.json", `[
+		{"client_id":"alice","secret":"alice-secret"},
+		{"client_id":"bob","secret":"bob-secret"}
+	]`))
+	if err != nil {
+		t.Fatalf("users: %v", err)
+	}
+	chatsRepo, err := chats.Load(writeTempFile(t, "chats.json", `[
+		{"chat_id":"dm:alice:bob","members":["alice","bob"]}
+	]`))
+	if err != nil {
+		t.Fatalf("chats: %v", err)
+	}
+
+	cfg := &config.Config{
+		RateLimit: ratelimit.Config{
+			MsgPerSec: 10, MsgBurst: 20,
+			AckPerSec: 20, AckBurst: 50,
+			ReadPerSec: 5, ReadBurst: 10,
+			PresencePerSec: 2, PresenceBurst: 5,
+			PreAuthConnsPerMin:    1000,
+			PreAuthBurst:          100,
+			MaxUnauthSocketsPerIP: 100,
+			MaxTotalConns:         1, // только одно соединение
+			MaxFrameBytes:         131072,
+		},
+	}
+
+	rl := ratelimit.New(cfg.RateLimit)
+	h := hub.New(hub.Deps{
+		Users:          users,
+		Chats:          chatsRepo,
+		Seq:            seq.NewStore(),
+		Buffer:         buffer.NewNoopMsgBuffer(),
+		ReactionBuffer: buffer.NewNoopReactionBuffer(),
+		ReadStore:      readstore.NewNoopReadStore(),
+		RateLimit:      rl,
+		Config:         cfg,
+		Logger:         logger.New(false),
+	})
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		// Глобальный лимит: при превышении — закрытие 1013.
+		if !rl.AllowTotalConn() {
+			_ = ws.WriteControl(websocket.CloseMessage,
+				websocket.FormatCloseMessage(protocol.CloseTryAgainLater, "server busy"),
+				time.Now().Add(time.Second))
+			_ = ws.Close()
+			return
+		}
+		defer rl.ReleaseTotalConn()
+
+		c := conn.New(ws, h, cfg, "127.0.0.1")
+		go c.WriteLoop()
+		c.ReadLoop()
+	})
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(func() {
+		h.Shutdown()
+		srv.Close()
+	})
+
+	// Первое соединение — успешно.
+	first := mustDial(t, srv.URL)
+	defer first.Close()
+	if err := first.Auth(aliceToken); err != nil {
+		t.Fatalf("first auth: %v", err)
+	}
+	if _, err := first.DecodeAuthOK(); err != nil {
+		t.Fatalf("first auth_ok: %v", err)
+	}
+
+	// Второе соединение — должно быть закрыто с кодом 1013.
+	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	second, _, err := websocket.DefaultDialer.Dial(url, nil)
+	if err != nil {
+		t.Fatalf("second dial: %v", err)
+	}
+	defer second.Close()
+
+	_ = second.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, err = second.ReadMessage()
+	if err == nil {
+		t.Fatal("second connection should be closed")
+	}
+	var ce *websocket.CloseError
+	if !errors.As(err, &ce) {
+		t.Fatalf("expected CloseError, got %v", err)
+	}
+	if ce.Code != protocol.CloseTryAgainLater {
+		t.Fatalf("close code = %d, want %d", ce.Code, protocol.CloseTryAgainLater)
+	}
+}
+
+// TestFrameLimit проверяет, что лимит размера кадра берётся из конфига:
+// при MaxFrameBytes=1024 кадр больше 1 KB закрывает соединение (1009).
+func TestFrameLimit(t *testing.T) {
+	users, err := auth.LoadUsers(writeTempFile(t, "users.json", `[
+		{"client_id":"alice","secret":"alice-secret"},
+		{"client_id":"bob","secret":"bob-secret"}
+	]`))
+	if err != nil {
+		t.Fatalf("users: %v", err)
+	}
+	chatsRepo, err := chats.Load(writeTempFile(t, "chats.json", `[
+		{"chat_id":"dm:alice:bob","members":["alice","bob"]}
+	]`))
+	if err != nil {
+		t.Fatalf("chats: %v", err)
+	}
+
+	cfg := &config.Config{
+		RateLimit: ratelimit.Config{
+			MsgPerSec: 10, MsgBurst: 20,
+			AckPerSec: 20, AckBurst: 50,
+			ReadPerSec: 5, ReadBurst: 10,
+			PresencePerSec: 2, PresenceBurst: 5,
+			PreAuthConnsPerMin:    1000,
+			PreAuthBurst:          100,
+			MaxUnauthSocketsPerIP: 100,
+			MaxTotalConns:         1000,
+			MaxFrameBytes:         1024, // 1 KB
+		},
+	}
+
+	rl := ratelimit.New(cfg.RateLimit)
+	h := hub.New(hub.Deps{
+		Users:          users,
+		Chats:          chatsRepo,
+		Seq:            seq.NewStore(),
+		Buffer:         buffer.NewNoopMsgBuffer(),
+		ReactionBuffer: buffer.NewNoopReactionBuffer(),
+		ReadStore:      readstore.NewNoopReadStore(),
+		RateLimit:      rl,
+		Config:         cfg,
+		Logger:         logger.New(false),
+	})
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		c := conn.New(ws, h, cfg, "127.0.0.1")
+		go c.WriteLoop()
+		c.ReadLoop()
+	})
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(func() {
+		h.Shutdown()
+		srv.Close()
+	})
+
+	// Маленький кадр (auth) проходит.
+	c := mustDial(t, srv.URL)
+	defer c.Close()
+	if err := c.Auth(aliceToken); err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+	if _, err := c.DecodeAuthOK(); err != nil {
+		t.Fatalf("auth_ok: %v", err)
+	}
+
+	// Кадр больше лимита — соединение закрывается с 1009.
+	// testclient не отдаёт код закрытия, поэтому проверяем через
+	// отдельное «сырое» соединение.
+	big := strings.Repeat("x", 4096)
+	if err := c.SendMsg(chatID, "big", big); err != nil {
+		t.Fatalf("send big: %v", err)
+	}
+	// Ждём, пока сервер закроет соединение: любой следующий Wait вернёт
+	// ошибку «connection closed».
+	if _, err := c.WaitTimeout("msg_result", 2*time.Second); err == nil {
+		t.Fatal("connection should be closed after oversized frame")
+	}
+
+	// Проверяем код закрытия на отдельном соединении.
+	raw, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws", nil)
+	if err != nil {
+		t.Fatalf("raw dial: %v", err)
+	}
+	defer raw.Close()
+	authFrame := `{"type":"auth","proto_version":1,"token":"` + aliceToken + `"}`
+	if err := raw.WriteMessage(websocket.TextMessage, []byte(authFrame)); err != nil {
+		t.Fatalf("raw auth: %v", err)
+	}
+	// Читаем auth_ok (маленький кадр проходит).
+	if _, _, err := raw.ReadMessage(); err != nil {
+		t.Fatalf("raw read auth_ok: %v", err)
+	}
+	// Отправляем кадр больше лимита.
+	oversized := `{"type":"msg","chat_id":"` + chatID + `","client_msg_id":"big2","enc":"none","payload":"` + big + `"}`
+	if err := raw.WriteMessage(websocket.TextMessage, []byte(oversized)); err != nil {
+		t.Fatalf("raw send big: %v", err)
+	}
+	_ = raw.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, err = raw.ReadMessage()
+	if err == nil {
+		t.Fatal("raw connection should be closed after oversized frame")
+	}
+	var ce *websocket.CloseError
+	if !errors.As(err, &ce) {
+		t.Fatalf("expected CloseError, got %v", err)
+	}
+	if ce.Code != websocket.CloseMessageTooBig {
+		t.Fatalf("close code = %d, want %d", ce.Code, websocket.CloseMessageTooBig)
+	}
+}
+
+// TestUnauthSocketLimit проверяет лимит одновременных неаутентифицированных
+// сокетов на IP: при MaxUnauthSocketsPerIP=1 второе соединение без auth
+// закрывается с кодом 4408.
+func TestUnauthSocketLimit(t *testing.T) {
+	users, err := auth.LoadUsers(writeTempFile(t, "users.json", `[
+		{"client_id":"alice","secret":"alice-secret"},
+		{"client_id":"bob","secret":"bob-secret"}
+	]`))
+	if err != nil {
+		t.Fatalf("users: %v", err)
+	}
+	chatsRepo, err := chats.Load(writeTempFile(t, "chats.json", `[
+		{"chat_id":"dm:alice:bob","members":["alice","bob"]}
+	]`))
+	if err != nil {
+		t.Fatalf("chats: %v", err)
+	}
+
+	cfg := &config.Config{
+		RateLimit: ratelimit.Config{
+			MsgPerSec: 10, MsgBurst: 20,
+			AckPerSec: 20, AckBurst: 50,
+			ReadPerSec: 5, ReadBurst: 10,
+			PresencePerSec: 2, PresenceBurst: 5,
+			PreAuthConnsPerMin:    1000,
+			PreAuthBurst:          100,
+			MaxUnauthSocketsPerIP: 1, // только один неаутентифицированный сокет
+			MaxTotalConns:         1000,
+			MaxFrameBytes:         131072,
+		},
+	}
+
+	rl := ratelimit.New(cfg.RateLimit)
+	h := hub.New(hub.Deps{
+		Users:          users,
+		Chats:          chatsRepo,
+		Seq:            seq.NewStore(),
+		Buffer:         buffer.NewNoopMsgBuffer(),
+		ReactionBuffer: buffer.NewNoopReactionBuffer(),
+		ReadStore:      readstore.NewNoopReadStore(),
+		RateLimit:      rl,
+		Config:         cfg,
+		Logger:         logger.New(false),
+	})
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		c := conn.New(ws, h, cfg, "127.0.0.1")
+		go c.WriteLoop()
+		c.ReadLoop()
+	})
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(func() {
+		h.Shutdown()
+		srv.Close()
+	})
+
+	// Первое соединение — открыто, но НЕ аутентифицировано (держит слот).
+	first := mustDial(t, srv.URL)
+	defer first.Close()
+
+	// Второе соединение — должно быть закрыто с кодом 4408.
+	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	second, _, err := websocket.DefaultDialer.Dial(url, nil)
+	if err != nil {
+		t.Fatalf("second dial: %v", err)
+	}
+	defer second.Close()
+
+	_ = second.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, err = second.ReadMessage()
+	if err == nil {
+		t.Fatal("second connection should be closed")
+	}
+	var ce *websocket.CloseError
+	if !errors.As(err, &ce) {
+		t.Fatalf("expected CloseError, got %v", err)
+	}
+	if ce.Code != protocol.CloseAuthTimeout {
+		t.Fatalf("close code = %d, want %d", ce.Code, protocol.CloseAuthTimeout)
+	}
+
+	// После аутентификации первого сокета слот освобождается —
+	// новое соединение снова проходит.
+	if err := first.Auth(aliceToken); err != nil {
+		t.Fatalf("first auth: %v", err)
+	}
+	if _, err := first.DecodeAuthOK(); err != nil {
+		t.Fatalf("first auth_ok: %v", err)
+	}
+
+	third := mustDial(t, srv.URL)
+	defer third.Close()
+	if err := third.Auth(bobToken); err != nil {
+		t.Fatalf("third auth: %v", err)
+	}
+	if _, err := third.DecodeAuthOK(); err != nil {
+		t.Fatalf("third auth_ok: %v", err)
+	}
 }

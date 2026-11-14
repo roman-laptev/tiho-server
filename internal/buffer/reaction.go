@@ -2,7 +2,6 @@ package buffer
 
 import (
 	"context"
-	"fmt"
 	"strconv"
 	"time"
 
@@ -160,8 +159,6 @@ func splitField(f string) []string {
 	out = append([]string{f[:last]}, out...)
 	return out
 }
-
-var _ = fmt.Sprintf
 
 // NoopReactionBuffer — деградация без Redis.
 type NoopReactionBuffer struct{}

@@ -17,6 +17,7 @@ import (
 	"messenger/internal/conn"
 	"messenger/internal/hub"
 	"messenger/internal/logger"
+	"messenger/internal/protocol"
 	"messenger/internal/ratelimit"
 	"messenger/internal/readstore"
 	"messenger/internal/seq"
@@ -98,7 +99,7 @@ func redisTestServer(t *testing.T) (*httptest.Server, *hub.Hub, string, string) 
 		if err != nil {
 			return
 		}
-		c := conn.New(ws, h, cfg)
+		c := conn.New(ws, h, cfg, "127.0.0.1")
 		go c.WriteLoop()
 		c.ReadLoop()
 	})
@@ -215,6 +216,115 @@ func TestSeenDedup(t *testing.T) {
 	}
 	if err := bob.WaitNoFrame("msg", 300*time.Millisecond); err != nil {
 		t.Fatalf("bob received duplicate msg: %v", err)
+	}
+}
+
+// TestBufferFullGlobal проверяет глобальный лимит msg_buffer: при маленьком
+// GlobalMax offline-получатель получает статус error с кодом buffer_full_global.
+func TestBufferFullGlobal(t *testing.T) {
+	rdb, err := buffer.NewRedis("127.0.0.1:6379")
+	if err != nil {
+		t.Skipf("redis unavailable: %v", err)
+	}
+	ctx := context.Background()
+	_ = rdb.FlushDB(ctx).Err()
+	t.Cleanup(func() { _ = rdb.FlushDB(ctx).Err() })
+
+	suffix := fmt.Sprintf("%s_%d", t.Name(), time.Now().UnixNano())
+	alice := "alice_" + suffix
+	bob := "bob_" + suffix
+	chat := "dm:" + alice + ":" + bob
+
+	usersJSON := fmt.Sprintf(`[
+		{"client_id":%q,"secret":"alice-secret"},
+		{"client_id":%q,"secret":"bob-secret"}
+	]`, alice, bob)
+	chatsJSON := fmt.Sprintf(`[
+		{"chat_id":%q,"members":[%q,%q]}
+	]`, chat, alice, bob)
+
+	users, err := auth.LoadUsers(writeTempFile(t, "users.json", usersJSON))
+	if err != nil {
+		t.Fatalf("users: %v", err)
+	}
+	chatsRepo, err := chats.Load(writeTempFile(t, "chats.json", chatsJSON))
+	if err != nil {
+		t.Fatalf("chats: %v", err)
+	}
+
+	cfg := &config.Config{
+		Buffer: buffer.Limits{
+			TTL:       time.Hour,
+			MaxBytes:  1 << 20,
+			MaxMsgs:   100,
+			GlobalMax: 1, // 1 байт — любое сообщение превысит лимит
+		},
+		RateLimit: ratelimit.Config{
+			MsgPerSec: 10, MsgBurst: 20,
+			AckPerSec: 20, AckBurst: 50,
+			ReadPerSec: 5, ReadBurst: 10,
+			PresencePerSec: 2, PresenceBurst: 5,
+			PreAuthConnsPerMin:    1000,
+			PreAuthBurst:          100,
+			MaxUnauthSocketsPerIP: 100,
+			MaxTotalConns:         1000,
+			MaxFrameBytes:         131072,
+		},
+	}
+
+	rl := ratelimit.New(cfg.RateLimit)
+	h := hub.New(hub.Deps{
+		Users:          users,
+		Chats:          chatsRepo,
+		Seq:            seq.NewStore(),
+		Buffer:         buffer.NewRedisMsgBuffer(rdb, cfg.Buffer),
+		ReactionBuffer: buffer.NewNoopReactionBuffer(),
+		ReadStore:      readstore.NewNoopReadStore(),
+		RateLimit:      rl,
+		Config:         cfg,
+		Logger:         logger.New(false),
+	})
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		c := conn.New(ws, h, cfg, "127.0.0.1")
+		go c.WriteLoop()
+		c.ReadLoop()
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(func() {
+		h.Shutdown()
+		srv.Close()
+	})
+
+	// Alice online, Bob offline.
+	aliceC := mustDial(t, srv.URL)
+	defer aliceC.Close()
+	if err := aliceC.Auth("alice-secret"); err != nil {
+		t.Fatalf("alice auth: %v", err)
+	}
+	if _, err := aliceC.DecodeAuthOK(); err != nil {
+		t.Fatalf("alice auth_ok: %v", err)
+	}
+
+	if err := aliceC.SendMsg(chat, "g1", "hello"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	result, err := aliceC.DecodeMsgResult()
+	if err != nil {
+		t.Fatalf("msg_result: %v", err)
+	}
+	if len(result.Recipients) != 1 {
+		t.Fatalf("recipients = %+v", result.Recipients)
+	}
+	r := result.Recipients[0]
+	if r.Status != "error" || r.Code != protocol.ErrBufferFullGlobal {
+		t.Fatalf("recipient = %+v, want error/buffer_full_global", r)
 	}
 }
 
