@@ -81,15 +81,15 @@ func redisTestServer(t *testing.T) (*httptest.Server, *hub.Hub, string, string) 
 
 	rl := ratelimit.New(cfg.RateLimit)
 	h := hub.New(hub.Deps{
-		Users:     users,
-		Chats:     chatsRepo,
-		Seq:       seq.NewStore(),
-		Buffer:    buffer.NewRedisMsgBuffer(rdb, cfg.Buffer),
+		Users:          users,
+		Chats:          chatsRepo,
+		Seq:            seq.NewStore(),
+		Buffer:         buffer.NewRedisMsgBuffer(rdb, cfg.Buffer),
 		ReactionBuffer: buffer.NewRedisReactionBuffer(rdb, cfg.ReactionBuffer),
-		ReadStore: readstore.NewRedisReadStore(rdb),
-		RateLimit: rl,
-		Config:    cfg,
-		Logger:    logger.New(false),
+		ReadStore:      readstore.NewRedisReadStore(rdb),
+		RateLimit:      rl,
+		Config:         cfg,
+		Logger:         logger.New(false),
 	})
 
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
@@ -216,6 +216,70 @@ func TestSeenDedup(t *testing.T) {
 	}
 	if err := bob.WaitNoFrame("msg", 300*time.Millisecond); err != nil {
 		t.Fatalf("bob received duplicate msg: %v", err)
+	}
+}
+
+// TestDedupKeepsOriginalStatus проверяет, что повторный msg с тем же
+// client_msg_id возвращает ИСХОДНЫЕ статусы получателей, а не пересчитанные
+// по текущему presence (PROTOCOL.md §4.2 п.2).
+//
+// Сценарий: Боб offline → первый msg даёт queued. Боб подключается.
+// Повтор того же msg должен вернуть queued (а не delivered).
+func TestDedupKeepsOriginalStatus(t *testing.T) {
+	srv, _, _, _ := redisTestServer(t)
+
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+
+	if err := alice.Auth("alice-secret"); err != nil {
+		t.Fatalf("alice auth: %v", err)
+	}
+	ok, err := alice.DecodeAuthOK()
+	if err != nil {
+		t.Fatalf("alice auth_ok: %v", err)
+	}
+	chat := ok.Chats[0].ChatID
+
+	// Боб offline: первый msg должен получить статус queued.
+	cmid := fmt.Sprintf("dedup-status-%d", time.Now().UnixNano())
+	if err := alice.SendMsg(chat, cmid, "offline"); err != nil {
+		t.Fatalf("send 1: %v", err)
+	}
+	r1, err := alice.DecodeMsgResult()
+	if err != nil {
+		t.Fatalf("msg_result 1: %v", err)
+	}
+	if len(r1.Recipients) != 1 || r1.Recipients[0].Status != "queued" {
+		t.Fatalf("first result: want queued, got %+v", r1.Recipients)
+	}
+
+	// Боб подключается — теперь он online.
+	bob := mustDial(t, srv.URL)
+	defer bob.Close()
+	if err := bob.Auth("bob-secret"); err != nil {
+		t.Fatalf("bob auth: %v", err)
+	}
+	if _, err := bob.DecodeAuthOK(); err != nil {
+		t.Fatalf("bob auth_ok: %v", err)
+	}
+	// Боб забирает буфер (msg из первого отправления).
+	if _, err := bob.DecodeMsg(); err != nil {
+		t.Fatalf("bob msg from buffer: %v", err)
+	}
+
+	// Повтор того же client_msg_id: статус должен остаться queued.
+	if err := alice.SendMsg(chat, cmid, "offline"); err != nil {
+		t.Fatalf("send 2: %v", err)
+	}
+	r2, err := alice.DecodeMsgResult()
+	if err != nil {
+		t.Fatalf("msg_result 2: %v", err)
+	}
+	if r2.Seq != r1.Seq {
+		t.Fatalf("seq changed on dedup: %d != %d", r2.Seq, r1.Seq)
+	}
+	if len(r2.Recipients) != 1 || r2.Recipients[0].Status != "queued" {
+		t.Fatalf("dedup result: want queued (original), got %+v", r2.Recipients)
 	}
 }
 

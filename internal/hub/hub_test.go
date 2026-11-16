@@ -1,11 +1,14 @@
 package hub_test
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,6 +37,13 @@ const (
 )
 
 func testServer(t *testing.T) (*httptest.Server, *hub.Hub) {
+	t.Helper()
+	return testServerWithReadStore(t, readstore.NewNoopReadStore())
+}
+
+// testServerWithReadStore — как testServer, но с заданным ReadStore
+// (нужно для проверки hwm без Redis).
+func testServerWithReadStore(t *testing.T, rs readstore.ReadStore) (*httptest.Server, *hub.Hub) {
 	t.Helper()
 
 	users, err := auth.LoadUsers(writeTempFile(t, "users.json", `[
@@ -70,15 +80,15 @@ func testServer(t *testing.T) (*httptest.Server, *hub.Hub) {
 
 	rl := ratelimit.New(cfg.RateLimit)
 	h := hub.New(hub.Deps{
-		Users:     users,
-		Chats:     chatsRepo,
-		Seq:       seq.NewStore(),
-		Buffer:    buffer.NewNoopMsgBuffer(),
+		Users:          users,
+		Chats:          chatsRepo,
+		Seq:            seq.NewStore(),
+		Buffer:         buffer.NewNoopMsgBuffer(),
 		ReactionBuffer: buffer.NewNoopReactionBuffer(),
-		ReadStore: readstore.NewNoopReadStore(),
-		RateLimit: rl,
-		Config:    cfg,
-		Logger:    logger.New(false),
+		ReadStore:      rs,
+		RateLimit:      rl,
+		Config:         cfg,
+		Logger:         logger.New(false),
 	})
 
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
@@ -295,6 +305,94 @@ func TestReadRelay(t *testing.T) {
 	}
 	if rd.From != bobID || rd.UpTo != msg.Seq {
 		t.Fatalf("read = %+v", rd)
+	}
+}
+
+// memReadStore — in-memory реализация readstore.ReadStore для тестов
+// (Redis не нужен). SetMax ведёт себя как Redis: max не откатывается.
+type memReadStore struct {
+	mu sync.Mutex
+	m  map[string][2]int64 // ключ "reader|chat" -> {up_to, read_ts}
+}
+
+func newMemReadStore() *memReadStore {
+	return &memReadStore{m: map[string][2]int64{}}
+}
+
+func (s *memReadStore) Available() bool { return true }
+
+func (s *memReadStore) GetMax(_ context.Context, reader, chatID string) (int64, int64, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.m[reader+"|"+chatID]
+	return v[0], v[1], ok, nil
+}
+
+func (s *memReadStore) SetMax(_ context.Context, reader, chatID string, upTo, readTS int64) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := reader + "|" + chatID
+	v := s.m[k]
+	if upTo > v[0] {
+		v = [2]int64{upTo, readTS}
+		s.m[k] = v
+	}
+	return v[0], nil
+}
+
+// TestReadResultUpToIsHWM — read_result.up_to отдаёт актуальный hwm,
+// а не исходный f.UpTo: повторный read с меньшим up_to не откатывает hwm
+// (PROTOCOL.md §11, edge case 8).
+func TestReadResultUpToIsHWM(t *testing.T) {
+	srv, _ := testServerWithReadStore(t, newMemReadStore())
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	bob := mustDial(t, srv.URL)
+	defer bob.Close()
+	authBoth(t, alice, bob)
+
+	if err := alice.SendMsg(chatID, "c1", "hi"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	msg, err := bob.DecodeMsg()
+	if err != nil {
+		t.Fatalf("bob msg: %v", err)
+	}
+	if _, err := alice.DecodeMsgResult(); err != nil {
+		t.Fatalf("msg_result: %v", err)
+	}
+
+	// Первый read — hwm становится msg.Seq.
+	if err := bob.SendRead(chatID, msg.Seq); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	raw, err := bob.Wait("read_result")
+	if err != nil {
+		t.Fatalf("read_result: %v", err)
+	}
+	var first protocol.ReadResultFrame
+	if err := json.Unmarshal(raw, &first); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if first.UpTo != msg.Seq {
+		t.Fatalf("first read_result.up_to = %d, want %d", first.UpTo, msg.Seq)
+	}
+
+	// Второй read с меньшим up_to — hwm не откатывается.
+	if err := bob.SendRead(chatID, 1); err != nil {
+		t.Fatalf("read 2: %v", err)
+	}
+	raw, err = bob.Wait("read_result")
+	if err != nil {
+		t.Fatalf("read_result 2: %v", err)
+	}
+	var second protocol.ReadResultFrame
+	if err := json.Unmarshal(raw, &second); err != nil {
+		t.Fatalf("unmarshal 2: %v", err)
+	}
+	if second.UpTo != msg.Seq {
+		t.Fatalf("second read_result.up_to = %d, want %d (hwm не откатывается)",
+			second.UpTo, msg.Seq)
 	}
 }
 

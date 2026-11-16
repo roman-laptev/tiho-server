@@ -204,14 +204,25 @@ func (h *Hub) OnMsg(c Conn, f *protocol.MsgFrame) {
 	}
 
 	if h.deps.Buffer.Available() {
-		if existingSeq, found := h.deps.Buffer.Seen(c.Context(), from, f.ClientMsgID); found {
+		if sr, found := h.deps.Buffer.Seen(c.Context(), from, f.ClientMsgID); found {
+			// Дедуп: отдаём ровно тот же msg_result, что и в первый раз
+			// (PROTOCOL.md §4.2 п.2). Статусы получателей НЕ пересчитываем
+			// по текущему presence — иначе клиент увидит ложный откат
+			// delivered → queued (или ложный error при недоступном Redis).
+			recipients := h.recipientsStatus(chat, from)
+			if len(sr.Recipients) > 0 {
+				var saved []protocol.Recipient
+				if err := json.Unmarshal(sr.Recipients, &saved); err == nil {
+					recipients = saved
+				}
+			}
 			h.sendToConn(c, protocol.MsgResultFrame{
 				Type:        "msg_result",
 				ChatID:      f.ChatID,
 				ClientMsgID: f.ClientMsgID,
-				Seq:         existingSeq,
+				Seq:         sr.Seq,
 				ServerTS:    now,
-				Recipients:  h.recipientsStatus(chat, from),
+				Recipients:  recipients,
 			})
 			return
 		}
@@ -287,7 +298,13 @@ func (h *Hub) OnMsg(c Conn, f *protocol.MsgFrame) {
 	})
 
 	if h.deps.Buffer.Available() {
-		_ = h.deps.Buffer.MarkSeen(c.Context(), from, f.ClientMsgID, seq)
+		// Сохраняем seq И исходные статусы получателей: повторный msg
+		// с тем же client_msg_id должен вернуть тот же msg_result.
+		recBytes, _ := json.Marshal(recipients)
+		_ = h.deps.Buffer.MarkSeen(c.Context(), from, f.ClientMsgID, buffer.SeenResult{
+			Seq:        seq,
+			Recipients: recBytes,
+		})
 	}
 }
 
@@ -363,7 +380,10 @@ func (h *Hub) OnRead(c Conn, f *protocol.ReadFrame) {
 	h.sendToConn(c, protocol.ReadResultFrame{
 		Type:   "read_result",
 		ChatID: f.ChatID,
-		UpTo:   f.UpTo,
+		// Актуальный hwm (после max), а не исходный f.UpTo:
+		// при повторном read с меньшим up_to клиент должен узнать,
+		// что hwm не откатился (PROTOCOL.md §11, edge case 8).
+		UpTo:   upTo,
 		Status: status,
 	})
 }

@@ -154,5 +154,15 @@ Headless-клиент (internal/testclient) + тесты в internal/hub:
 
 ## 11. Что дальше (после MVP)
 
-1. Блок 2: Redis-реализации buffer.RedisMsgBuffer, readstore.RedisReadStore, seq.InitFrom.
-2. Flutter-клиент
+Сделано: Redis-реализации (RedisMsgBuffer, RedisReactionBuffer, RedisReadStore),
+seq.InitFrom, Flutter-клиент (реакции, reply/forward, медиа, темы), медиа-слой
+(upload/download, квоты, cleanup).
+
+Дальше:
+1. E2E-шифрование: enc:"aesgcm-v1", X25519 + TOFU, payload — base64 шифротекста
+   JSON {text, entities} (PROTOCOL.md §13, §16).
+2. Группы: fan-out по members, агрегированный read «все прочитали».
+3. Persistence read_hwm: ReadStore → SQLite (сейчас Redis без AOF — known limitation).
+4. Мультиустройство: несколько соединений на client_id, синхронизация.
+5. Push-уведомления: FCM/APNs.
+6. Форматирование текста: entities внутри payload (PROTOCOL.md §16).

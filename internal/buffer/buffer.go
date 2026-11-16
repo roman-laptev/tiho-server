@@ -2,6 +2,7 @@ package buffer
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"strconv"
@@ -34,11 +35,20 @@ type MsgBuffer interface {
 	Push(ctx context.Context, recipient string, seq int64, frame []byte) (PushResult, error)
 	Drain(ctx context.Context, recipient string) ([][]byte, error)
 	Remove(ctx context.Context, recipient, chatID string, seq int64) error
-	Seen(ctx context.Context, sender, clientMsgID string) (int64, bool)
-	MarkSeen(ctx context.Context, sender, clientMsgID string, seq int64) error
+	Seen(ctx context.Context, sender, clientMsgID string) (SeenResult, bool)
+	MarkSeen(ctx context.Context, sender, clientMsgID string, sr SeenResult) error
 	// MaxSeq возвращает максимальный seq в буфере получателя (0, если пусто).
 	// Нужен для инициализации seq-счётчиков при старте сервера.
 	MaxSeq(ctx context.Context, recipient string) (int64, error)
+}
+
+// SeenResult — сохранённый результат первого приёма сообщения.
+// Нужен, чтобы повторный msg с тем же client_msg_id отдавал
+// ровно тот же msg_result (PROTOCOL.md §4.2 п.2), а не пересчитывал
+// статусы получателей по текущему presence.
+type SeenResult struct {
+	Seq        int64
+	Recipients []byte // JSON исходного msg_result.recipients
 }
 
 type RedisMsgBuffer struct {
@@ -230,23 +240,36 @@ func (b *RedisMsgBuffer) MaxSeq(ctx context.Context, recipient string) (int64, e
 }
 
 // Seen проверяет, видел ли сервер client_msg_id от sender (дедуп).
-func (b *RedisMsgBuffer) Seen(ctx context.Context, sender, clientMsgID string) (int64, bool) {
+// Возвращает сохранённый seq и исходный список статусов получателей.
+func (b *RedisMsgBuffer) Seen(ctx context.Context, sender, clientMsgID string) (SeenResult, bool) {
 	if b.rdb == nil {
-		return 0, false
+		return SeenResult{}, false
 	}
-	v, err := b.rdb.Get(ctx, seenKey(sender, clientMsgID)).Int64()
+	raw, err := b.rdb.Get(ctx, seenKey(sender, clientMsgID)).Bytes()
 	if err != nil {
-		return 0, false
+		return SeenResult{}, false
 	}
-	return v, true
+	var sr SeenResult
+	if err := json.Unmarshal(raw, &sr); err != nil {
+		// Старый формат (голое число) — совместимость на время TTL.
+		if seq, perr := strconv.ParseInt(string(raw), 10, 64); perr == nil {
+			return SeenResult{Seq: seq}, true
+		}
+		return SeenResult{}, false
+	}
+	return sr, true
 }
 
-// MarkSeen запоминает client_msg_id → seq с TTL 10 минут.
-func (b *RedisMsgBuffer) MarkSeen(ctx context.Context, sender, clientMsgID string, seq int64) error {
+// MarkSeen запоминает client_msg_id → {seq, recipients} с TTL 10 минут.
+func (b *RedisMsgBuffer) MarkSeen(ctx context.Context, sender, clientMsgID string, sr SeenResult) error {
 	if b.rdb == nil {
 		return nil
 	}
-	return b.rdb.Set(ctx, seenKey(sender, clientMsgID), seq, 10*time.Minute).Err()
+	raw, err := json.Marshal(sr)
+	if err != nil {
+		return err
+	}
+	return b.rdb.Set(ctx, seenKey(sender, clientMsgID), raw, 10*time.Minute).Err()
 }
 
 // NewRedis подключается к Redis и проверяет ping.
@@ -279,11 +302,11 @@ func (n *NoopMsgBuffer) Remove(ctx context.Context, recipient, chatID string, se
 	return nil
 }
 
-func (n *NoopMsgBuffer) Seen(ctx context.Context, sender, clientMsgID string) (int64, bool) {
-	return 0, false
+func (n *NoopMsgBuffer) Seen(ctx context.Context, sender, clientMsgID string) (SeenResult, bool) {
+	return SeenResult{}, false
 }
 
-func (n *NoopMsgBuffer) MarkSeen(ctx context.Context, sender, clientMsgID string, seq int64) error {
+func (n *NoopMsgBuffer) MarkSeen(ctx context.Context, sender, clientMsgID string, sr SeenResult) error {
 	return nil
 }
 

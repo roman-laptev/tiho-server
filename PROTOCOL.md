@@ -122,7 +122,7 @@ reason: invalid_token, proto_version_unsupported. После auth_err — зак
 ### 4.2. Сервер: обработка
 
 1. Валидация: chat_id существует, отправитель в members, payload ≤ лимита, enc известен.
-2. Дедуп: если seen:{from}:{client_msg_id} есть → идемпотентный msg_result с тем же seq, в буфер не кладём.
+2. Дедуп: если seen:{from}:{client_msg_id} есть → идемпотентный msg_result с тем же seq И теми же recipients (исходные статусы сохраняются в seen, не пересчитываются по текущему presence), в буфер не кладём.
 3. seq = next_seq(chat_id) — max(server_ts_ms, last_seq+1), обновляет last_seq в памяти.
 4. Для каждого получателя (members кроме from):
    - online → пишем msg в сокет, статус delivered;
@@ -307,7 +307,7 @@ rate_limited.
 
 {"type":"read_result","chat_id":"...","up_to":40,"status":"stored"}
 
-status: delivered (хотя бы один автор online, ретранслировано) | stored (все offline, сохранено в read_hwm).
+status: delivered (хотя бы один автор online, ретранслировано) | stored (все offline, сохранено в read_hwm) | degraded (read_hwm недоступен — Redis недоступен; отметка НЕ сохранена, клиент не должен ставить ✓✓).
 
 - Если new == old — идемпотентный read_result, без ретрансляции.
 
