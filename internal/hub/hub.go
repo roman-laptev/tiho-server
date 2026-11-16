@@ -39,12 +39,9 @@ type Deps struct {
 	RateLimit      *ratelimit.Limiter
 	Config         *config.Config
 	Logger         *logger.Logger
-	// MediaAccess — индекс «blob → чаты» для проверки прав на скачивание.
+	// Media — in-memory зеркало .meta (владелец, чаты, квота).
 	// Может быть nil (media отключено).
-	MediaAccess media.AccessStore
-	// MediaMeta — метаданные blob'ов на диске (источник истины).
-	// Может быть nil (media отключено).
-	MediaMeta media.MetaStore
+	Media *media.MemStore
 }
 
 type Hub struct {
@@ -238,23 +235,17 @@ func (h *Hub) OnMsg(c Conn, f *protocol.MsgFrame) {
 	}
 	outBytes, _ := json.Marshal(out)
 
-	// Если в сообщении есть медиа — регистрируем blob в индексе доступа
-	// (media_chats:{sha} += chat_id). Blob хранится один раз, чатов может быть много.
+	// Если в сообщении есть медиа — регистрируем blob в чате.
+	// MemStore пишет .meta (источник истины) и обновляет память.
+	// Blob хранится один раз, чатов может быть много.
 	if len(f.Media) > 0 {
 		var m struct {
 			MediaID string `json:"media_id"`
 		}
 		if err := json.Unmarshal(f.Media, &m); err == nil && m.MediaID != "" {
-			// Redis-кэш.
-			if h.deps.MediaAccess != nil {
-				if err := h.deps.MediaAccess.AddChat(c.Context(), m.MediaID, f.ChatID); err != nil {
-					log.Printf("media access add %s -> %s: %v", m.MediaID, f.ChatID, err)
-				}
-			}
-			// Источник истины на диске (.meta).
-			if h.deps.MediaMeta != nil {
-				if err := h.deps.MediaMeta.AddChat(m.MediaID, f.ChatID); err != nil {
-					log.Printf("media meta add %s -> %s: %v", m.MediaID, f.ChatID, err)
+			if h.deps.Media != nil {
+				if err := h.deps.Media.AddChat(m.MediaID, f.ChatID); err != nil {
+					log.Printf("media add chat %s -> %s: %v", m.MediaID, f.ChatID, err)
 				}
 			}
 		}

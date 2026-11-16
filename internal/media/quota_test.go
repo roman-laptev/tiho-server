@@ -14,39 +14,10 @@ import (
 	"messenger/internal/ratelimit"
 )
 
-// memQuota — in-memory QuotaStore.
-type memQuota struct{ m map[string]int64 }
-
-func newMemQuota() *memQuota { return &memQuota{m: map[string]int64{}} }
-
-func (q *memQuota) Add(ctx context.Context, id string, size int64) error {
-	q.m[id] += size
-	return nil
-}
-func (q *memQuota) Sub(ctx context.Context, id string, size int64) error {
-	q.m[id] -= size
-	if q.m[id] < 0 {
-		q.m[id] = 0
-	}
-	return nil
-}
-func (q *memQuota) Get(ctx context.Context, id string) (int64, error) { return q.m[id], nil }
-func (q *memQuota) Reconcile(ctx context.Context, metas map[string]BlobMeta) error {
-	q.m = map[string]int64{}
-	for _, m := range metas {
-		if m.Owner != "" {
-			q.m[m.Owner] += m.Size
-		}
-	}
-	return nil
-}
-
-// setupFull — Handlers с дисковым .meta и in-memory квотой.
+// setupFull — Handlers с дисковым .meta, MemStore и квотой.
 func setupFull(t *testing.T, quotaMB int, rl *ratelimit.Limiter) (*Handlers, string) {
 	t.Helper()
 	h, dir := setupHandlers(t)
-	h.Meta = NewDiskMetaStore(filepath.Join(dir, "blobs"))
-	h.Quota = newMemQuota()
 	h.RL = rl
 	h.Cfg.Media.QuotaMB = quotaMB
 	return h, dir
@@ -96,6 +67,9 @@ func TestUploadDedupNoQuota(t *testing.T) {
 	if code := uploadReq(t, h, "tok-a", data); code != http.StatusOK {
 		t.Fatalf("dedup: want 200, got %d", code)
 	}
+	if got := h.Mem.Quota("alice"); got != int64(len(data)) {
+		t.Fatalf("quota after dedup: want %d, got %d", len(data), got)
+	}
 }
 
 // TestUploadRateLimit — превышение rate_per_min даёт 429.
@@ -115,53 +89,44 @@ func TestUploadRateLimit(t *testing.T) {
 	}
 }
 
-// TestMetaSurvivesRedisLoss — при пустом Redis доступ восстанавливается из .meta.
-func TestMetaSurvivesRedisLoss(t *testing.T) {
-	h, _ := setupFull(t, 128, nil)
-	sha := upload(t, h, []byte("persisted"))
-	// Владелец и чат записаны в .meta.
-	if _, err := h.Meta.SetOwnerIfAbsent(sha, "alice", int64(len("persisted"))); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.Meta.AddChat(sha, "c1"); err != nil {
-		t.Fatal(err)
-	}
-	// Имитируем потерю Redis: очищаем кэш.
-	h.Owners = &memOwners{m: map[string]string{}}
-	h.Access = newMemAccess()
-
-	// Владелец всё равно получает доступ.
-	if code := download(t, h, "tok-a", sha); code != http.StatusOK {
-		t.Fatalf("owner via meta: want 200, got %d", code)
-	}
-	// Участник чата c1 — тоже.
-	if code := download(t, h, "tok-b", sha); code != http.StatusOK {
-		t.Fatalf("member via meta: want 200, got %d", code)
-	}
-	// Посторонний — нет.
-	if code := download(t, h, "tok-e", sha); code != http.StatusForbidden {
-		t.Fatalf("stranger via meta: want 403, got %d", code)
-	}
-}
-
-// TestReconcile — квота пересчитывается по .meta.
-func TestReconcile(t *testing.T) {
+// TestRestartRebuildsFromDisk — после «рестарта» MemStore строится из .meta:
+// владелец, чаты и квота восстанавливаются без Redis.
+func TestRestartRebuildsFromDisk(t *testing.T) {
 	h, dir := setupFull(t, 128, nil)
+	sha := upload(t, h, []byte("persisted"))
+	if _, err := h.Mem.SetOwnerIfAbsent(sha, "alice", int64(len("persisted"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Mem.AddChat(sha, "c1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// «Рестарт»: новый MemStore из того же .meta.
 	root := filepath.Join(dir, "blobs")
-	sha1 := upload(t, h, []byte("aaaa"))
-	sha2 := upload(t, h, []byte("bbbbbb"))
-	_, _ = h.Meta.SetOwnerIfAbsent(sha1, "alice", 4)
-	_, _ = h.Meta.SetOwnerIfAbsent(sha2, "alice", 6)
+	mem2, err := NewMemStore(NewDiskMetaStore(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mem2.Owner(sha); got != "alice" {
+		t.Fatalf("owner after restart: want alice, got %q", got)
+	}
+	if chats := mem2.Chats(sha); len(chats) != 1 || chats[0] != "c1" {
+		t.Fatalf("chats after restart: want [c1], got %v", chats)
+	}
+	if got := mem2.Quota("alice"); got != int64(len("persisted")) {
+		t.Fatalf("quota after restart: want %d, got %d", len("persisted"), got)
+	}
 
-	// Счётчик «испорчен» (как после потери Redis).
-	q := h.Quota.(*memQuota)
-	q.m["alice"] = 999
-
-	c := NewCleaner(h.Store, root, 72, 60, nil, nil, h.Meta, h.Quota)
-	c.Reconcile(context.Background())
-
-	if got, _ := h.Quota.Get(context.Background(), "alice"); got != 10 {
-		t.Fatalf("reconcile: want 10, got %d", got)
+	// Доступ через новый MemStore работает.
+	h.Mem = mem2
+	if code := download(t, h, "tok-a", sha); code != http.StatusOK {
+		t.Fatalf("owner via rebuilt mem: want 200, got %d", code)
+	}
+	if code := download(t, h, "tok-b", sha); code != http.StatusOK {
+		t.Fatalf("member via rebuilt mem: want 200, got %d", code)
+	}
+	if code := download(t, h, "tok-e", sha); code != http.StatusForbidden {
+		t.Fatalf("stranger via rebuilt mem: want 403, got %d", code)
 	}
 }
 
@@ -170,8 +135,9 @@ func TestCleanupRemovesMetaAndQuota(t *testing.T) {
 	h, dir := setupFull(t, 128, nil)
 	root := filepath.Join(dir, "blobs")
 	sha := upload(t, h, []byte("to-delete"))
-	_, _ = h.Meta.SetOwnerIfAbsent(sha, "alice", int64(len("to-delete")))
-	_ = h.Quota.Add(context.Background(), "alice", int64(len("to-delete")))
+	if _, err := h.Mem.SetOwnerIfAbsent(sha, "alice", int64(len("to-delete"))); err != nil {
+		t.Fatal(err)
+	}
 
 	// Состариваем файл.
 	oldTime := time.Now().Add(-100 * time.Hour)
@@ -179,7 +145,7 @@ func TestCleanupRemovesMetaAndQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := NewCleaner(h.Store, root, 72, 60, h.Owners, h.Access, h.Meta, h.Quota)
+	c := NewCleaner(h.Store, root, 72, 60, h.Mem)
 	if count, _ := c.SweepOnce(time.Now()); count != 1 {
 		t.Fatalf("want 1 removed, got %d", count)
 	}
@@ -188,7 +154,72 @@ func TestCleanupRemovesMetaAndQuota(t *testing.T) {
 		t.Fatal("meta should be deleted")
 	}
 	// Квота уменьшена.
-	if got, _ := h.Quota.Get(context.Background(), "alice"); got != 0 {
+	if got := h.Mem.Quota("alice"); got != 0 {
 		t.Fatalf("quota: want 0, got %d", got)
+	}
+	// Blob'а нет в памяти.
+	if _, ok := h.Mem.Get(sha); ok {
+		t.Fatal("blob should be removed from mem")
+	}
+}
+
+// TestRepairOrphans — при старте: файл без .meta получает .meta,
+// .meta без файла удаляется.
+func TestRepairOrphans(t *testing.T) {
+	h, dir := setupFull(t, 128, nil)
+	root := filepath.Join(dir, "blobs")
+
+	// Файл без .meta.
+	orphanSha := upload(t, h, []byte("no-meta"))
+	// .meta без файла.
+	ghostSha := strings.Repeat("a", 64)
+	if err := h.Meta.Put(ghostSha, BlobMeta{Owner: "alice", Size: 10}); err != nil {
+		t.Fatal(err)
+	}
+
+	diskMeta := NewDiskMetaStore(root)
+	files, metas, err := diskMeta.Repair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if files != 1 {
+		t.Fatalf("orphan files: want 1, got %d", files)
+	}
+	if metas != 1 {
+		t.Fatalf("orphan metas: want 1, got %d", metas)
+	}
+	// У файла появился .meta с пустым владельцем.
+	m, ok, err := diskMeta.Get(orphanSha)
+	if err != nil || !ok {
+		t.Fatalf("orphan file should get meta: ok=%v err=%v", ok, err)
+	}
+	if m.Owner != "" {
+		t.Fatalf("orphan owner: want empty, got %q", m.Owner)
+	}
+	// .meta без файла удалён.
+	if _, ok, _ := diskMeta.Get(ghostSha); ok {
+		t.Fatal("ghost meta should be deleted")
+	}
+}
+
+// TestCleanupRemovesOrphanFile — файл с пустым владельцем удаляется по TTL.
+func TestCleanupRemovesOrphanFile(t *testing.T) {
+	h, dir := setupFull(t, 128, nil)
+	root := filepath.Join(dir, "blobs")
+	sha := upload(t, h, []byte("orphan"))
+	// .meta с пустым владельцем (как после Repair).
+	if _, err := h.Mem.SetOwnerIfAbsent(sha, "", int64(len("orphan"))); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-100 * time.Hour)
+	if err := touchFile(root, sha, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	c := NewCleaner(h.Store, root, 72, 60, h.Mem)
+	if count, _ := c.SweepOnce(time.Now()); count != 1 {
+		t.Fatalf("want 1 removed, got %d", count)
+	}
+	if h.Store.Exists(context.Background(), sha) {
+		t.Fatal("orphan file should be deleted")
 	}
 }

@@ -9,7 +9,7 @@ import (
 )
 
 // TestCleanerSweep — janitor удаляет только файлы старше TTL,
-// свежие и .tmp не трогает, Redis-ключи чистит.
+// свежие и .tmp не трогает, .meta и квоту чистит.
 func TestCleanerSweep(t *testing.T) {
 	dir := t.TempDir()
 	root := filepath.Join(dir, "blobs")
@@ -17,17 +17,24 @@ func TestCleanerSweep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	owners := &memOwners{m: map[string]string{}}
-	access := newMemAccess()
+	meta := NewDiskMetaStore(root)
+	mem, err := NewMemStore(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Старый blob (старше TTL).
 	oldSha := upload(t, &Handlers{Store: store}, []byte("old"))
 	// Свежий blob.
 	newSha := upload(t, &Handlers{Store: store}, []byte("new"))
 
-	// Владелец и индекс для старого blob'а.
-	_, _ = owners.SetIfAbsent(oldSha, "alice")
-	_ = access.AddChat(context.Background(), oldSha, "c1")
+	// Владелец и чат для старого blob'а.
+	if _, err := mem.SetOwnerIfAbsent(oldSha, "alice", int64(len("old"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.AddChat(oldSha, "c1"); err != nil {
+		t.Fatal(err)
+	}
 
 	// Состариваем старый файл на 100 часов.
 	oldTime := time.Now().Add(-100 * time.Hour)
@@ -35,7 +42,7 @@ func TestCleanerSweep(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := NewCleaner(store, root, 72, 60, owners, access, nil, nil)
+	c := NewCleaner(store, root, 72, 60, mem)
 	count, bytes := c.SweepOnce(time.Now())
 	if count != 1 {
 		t.Fatalf("want 1 removed, got %d", count)
@@ -51,12 +58,15 @@ func TestCleanerSweep(t *testing.T) {
 	if !store.Exists(context.Background(), newSha) {
 		t.Fatal("new blob should remain")
 	}
-	// Redis-ключи старого blob'а очищены.
-	if owner, _ := owners.GetOwner(oldSha); owner != "" {
+	// Метаданные и квота старого blob'а очищены.
+	if owner := mem.Owner(oldSha); owner != "" {
 		t.Fatalf("owner should be deleted, got %q", owner)
 	}
-	if chats, _ := access.Chats(context.Background(), oldSha); len(chats) != 0 {
-		t.Fatalf("access index should be deleted, got %v", chats)
+	if chats := mem.Chats(oldSha); len(chats) != 0 {
+		t.Fatalf("chats should be deleted, got %v", chats)
+	}
+	if q := mem.Quota("alice"); q != 0 {
+		t.Fatalf("quota should be 0, got %d", q)
 	}
 }
 
@@ -78,7 +88,7 @@ func TestCleanerSkipsTmp(t *testing.T) {
 	oldTime := time.Now().Add(-100 * time.Hour)
 	_ = os.Chtimes(tmpPath, oldTime, oldTime)
 
-	c := NewCleaner(store, root, 72, 60, nil, nil, nil, nil)
+	c := NewCleaner(store, root, 72, 60, nil)
 	if count, _ := c.SweepOnce(time.Now()); count != 0 {
 		t.Fatalf("want 0 removed, got %d", count)
 	}
@@ -107,7 +117,7 @@ func TestTouchExtendsLife(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := NewCleaner(store, root, 72, 60, nil, nil, nil, nil)
+	c := NewCleaner(store, root, 72, 60, nil)
 	if count, _ := c.SweepOnce(time.Now()); count != 0 {
 		t.Fatalf("want 0 removed after touch, got %d", count)
 	}

@@ -10,9 +10,9 @@ import (
 )
 
 // BlobMeta — метаданные blob'а, хранящиеся на диске рядом с файлом.
-// Это ИСТОЧНИК ИСТИНЫ: Redis — лишь кэш. При потере Redis (рестарт без
-// persistence, вытеснение, истечение TTL) доступ и учёт квоты восстанавливаются
-// из .meta-файлов.
+// Это ЕДИНСТВЕННЫЙ ИСТОЧНИК ИСТИНЫ: владелец, список чатов и размер.
+// Redis в медиа-слое не участвует; при старте MemStore строится из .meta,
+// поэтому доступ и учёт квоты переживают рестарт сервера.
 type BlobMeta struct {
 	Owner   string   `json:"owner"`
 	Size    int64    `json:"size"`
@@ -33,7 +33,9 @@ type MetaStore interface {
 	AddChat(sha256, chatID string) error
 	// Delete удаляет метаданные.
 	Delete(sha256 string) error
-	// List обходит все метаданные (для reconcile квоты).
+	// List обходит все метаданные (для построения MemStore при старте).
+	// Ошибка обхода пробрасывается: вызывающий не должен принимать
+	// «пустой список» за «на диске ничего нет».
 	List() (map[string]BlobMeta, error)
 }
 
@@ -119,6 +121,8 @@ func (s *DiskMetaStore) AddChat(sha256, chatID string) error {
 		return err
 	}
 	if !ok {
+		// .meta ещё нет (например, файл появился без метаданных) —
+		// создаём запись с пустым владельцем: janitor удалит её по TTL.
 		m.Created = time.Now().UnixMilli()
 	}
 	for _, c := range m.Chats {
@@ -143,7 +147,15 @@ func (s *DiskMetaStore) Delete(sha256 string) error {
 func (s *DiskMetaStore) List() (map[string]BlobMeta, error) {
 	out := map[string]BlobMeta{}
 	err := filepath.WalkDir(s.root, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
+			// Ошибку обхода корня пробрасываем: пустой результат
+			// нельзя трактовать как «на диске нет blob'ов».
+			if path == s.root {
+				return err
+			}
+			return nil // недоступный подкаталог пропускаем
+		}
+		if d.IsDir() {
 			return nil
 		}
 		if filepath.Ext(path) != ".meta" {
@@ -165,6 +177,57 @@ func (s *DiskMetaStore) List() (map[string]BlobMeta, error) {
 	return out, err
 }
 
+// Repair — сверка диска при старте (синхронно, до построения MemStore).
+//   - файл без .meta → создаём .meta с пустым владельцем (janitor уберёт по TTL);
+//   - .meta без файла → удаляем .meta (метаданные без данных бесполезны).
+//
+// Возвращает количество исправленных записей каждого типа.
+func (s *DiskMetaStore) Repair() (orphanFiles, orphanMetas int, err error) {
+	metas, err := s.List()
+	if err != nil {
+		return 0, 0, err
+	}
+	seen := make(map[string]bool, len(metas))
+	walkErr := filepath.WalkDir(s.root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			if path == s.root {
+				return err
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		ext := filepath.Ext(path)
+		if ext == ".tmp" {
+			return nil // недописанные файлы не трогаем
+		}
+		base := filepath.Base(path)
+		if ext == ".meta" {
+			sha := base[:len(base)-len(".meta")]
+			seen[sha] = true
+			if _, statErr := os.Stat(blobPath(s.root, sha)); os.IsNotExist(statErr) {
+				if delErr := s.Delete(sha); delErr == nil {
+					orphanMetas++
+				}
+			}
+			return nil
+		}
+		// Обычный blob: если .meta нет — создаём с пустым владельцем.
+		if _, ok := metas[base]; !ok {
+			info, statErr := d.Info()
+			if statErr != nil {
+				return nil
+			}
+			if _, putErr := s.SetOwnerIfAbsent(base, "", info.Size()); putErr == nil {
+				orphanFiles++
+			}
+		}
+		return nil
+	})
+	return orphanFiles, orphanMetas, walkErr
+}
+
 // NoopMetaStore — деградация (media.root недоступен).
 type NoopMetaStore struct{}
 
@@ -180,3 +243,4 @@ func (n *NoopMetaStore) SetOwnerIfAbsent(sha256, clientID string, size int64) (b
 func (n *NoopMetaStore) AddChat(sha256, chatID string) error { return nil }
 func (n *NoopMetaStore) Delete(sha256 string) error          { return nil }
 func (n *NoopMetaStore) List() (map[string]BlobMeta, error)  { return map[string]BlobMeta{}, nil }
+func (n *NoopMetaStore) Repair() (int, int, error)           { return 0, 0, nil }

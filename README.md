@@ -75,6 +75,11 @@ supersede, offline-буфер, дедуп `seen`, `read_hwm`.
 - `users_file` / `chats_file` — статические списки пользователей и чатов
 - `buffer` — лимиты `msg`-буфера (`TTL`, `MaxBytes`, `MaxMsgs`, `GlobalMax`)
 - `rate_limit` — лимиты token bucket (см. PROTOCOL.md §14)
+- `media` — медиа-слой: `root` (каталог blob'ов), `ttl_hours` (TTL по mtime),
+  `max_file_size_mb`, `quota_mb` (на пользователя), `rate_per_min`,
+  `cleanup_interval_min` (период janitor'а). Redis для медиа **не нужен**:
+  владелец, чаты и квота хранятся в `.meta` рядом с файлами и
+  восстанавливаются в память при старте (см. ARCHITECTURE.md §8).
 
 `users.json` и `chats.json` — админские статические файлы. В репозиторий не коммитятся
 (в `.gitignore`); шаблоны — `users.example.json`, `chats.example.json`.
@@ -110,5 +115,5 @@ supersede, offline-буфер, дедуп `seen`, `read_hwm`.
     internal/seq/             — seq-счётчики в памяти
     internal/ratelimit/       — token bucket (pre/post-auth)
     internal/logger/          — verbose-логирование
-    internal/media/           — заглушка BlobStore (future)
+    internal/media/           — blob'ы на диске: .meta + MemStore, janitor по TTL
     internal/testclient/      — headless-клиент для тестов

@@ -10,57 +10,33 @@ import (
 )
 
 // Cleaner — фоновая очистка blob'ов по TTL (по mtime файла).
-// Redis-ключи (media_owner, media_chats) истекают сами, но файлы на диске
-// нужно удалять отдельно — иначе диск растёт бесконечно.
+// Метаданные (.meta) и учёт квоты живут в MemStore; janitor удаляет
+// файл и запись из MemStore (которая удаляет .meta и вычитает квоту).
 type Cleaner struct {
 	store    BlobStore
 	root     string
 	ttl      time.Duration
 	interval time.Duration
-	owners   OwnerStore
-	access   AccessStore
-	meta     MetaStore
-	quota    QuotaStore
+	mem      *MemStore
 }
 
-func NewCleaner(store BlobStore, root string, ttlHours, intervalMin int, owners OwnerStore, access AccessStore, meta MetaStore, quota QuotaStore) *Cleaner {
+func NewCleaner(store BlobStore, root string, ttlHours, intervalMin int, mem *MemStore) *Cleaner {
 	return &Cleaner{
 		store:    store,
 		root:     root,
 		ttl:      time.Duration(ttlHours) * time.Hour,
 		interval: time.Duration(intervalMin) * time.Minute,
-		owners:   owners,
-		access:   access,
-		meta:     meta,
-		quota:    quota,
+		mem:      mem,
 	}
-}
-
-// Reconcile — пересчёт квоты по .meta на диске (вызывается при старте).
-// Redis-счётчики становятся производными от фактического состояния диска.
-func (c *Cleaner) Reconcile(ctx context.Context) {
-	if c.meta == nil || c.quota == nil {
-		return
-	}
-	metas, err := c.meta.List()
-	if err != nil {
-		log.Printf("media reconcile: list meta: %v", err)
-		return
-	}
-	if err := c.quota.Reconcile(ctx, metas); err != nil {
-		log.Printf("media reconcile: %v", err)
-		return
-	}
-	log.Printf("media reconcile: %d blobs", len(metas))
 }
 
 // Run — блокирующий цикл; останавливается по ctx.Done().
+// MemStore уже построен из .meta до старта (см. main), поэтому
+// отдельный Reconcile не нужен.
 func (c *Cleaner) Run(ctx context.Context) {
 	if c.store == nil || !c.store.Available() || c.root == "" || c.ttl <= 0 {
 		return
 	}
-	// Пересчёт квоты по диску до первого прохода очистки.
-	c.Reconcile(ctx)
 	ticker := time.NewTicker(c.interval)
 	defer ticker.Stop()
 	for {
@@ -90,8 +66,9 @@ func (c *Cleaner) SweepOnce(now time.Time) (int, int64) {
 		if d.IsDir() {
 			return nil
 		}
-		// Пропускаем временные файлы (пишутся в Put).
-		if filepath.Ext(path) == ".tmp" {
+		// Пропускаем временные файлы (пишутся в Put) и .meta.
+		ext := filepath.Ext(path)
+		if ext == ".tmp" || ext == ".meta" {
 			return nil
 		}
 		info, err := d.Info()
@@ -103,10 +80,10 @@ func (c *Cleaner) SweepOnce(now time.Time) (int, int64) {
 		}
 		sha := filepath.Base(path)
 		size := info.Size()
-		// Владелец и размер берём из .meta (источник истины) до удаления.
+		// Владелец и размер берём из MemStore (зеркало .meta) до удаления.
 		var owner string
-		if c.meta != nil {
-			if m, ok, err := c.meta.Get(sha); err == nil && ok {
+		if c.mem != nil {
+			if m, ok := c.mem.Get(sha); ok {
 				owner = m.Owner
 				if m.Size > 0 {
 					size = m.Size
@@ -117,20 +94,12 @@ func (c *Cleaner) SweepOnce(now time.Time) (int, int64) {
 			log.Printf("media cleanup: delete %s: %v", sha, err)
 			return nil
 		}
-		// Удаляем метаданные вместе с blob'ом.
-		if c.meta != nil {
-			_ = c.meta.Delete(sha)
+		// Удаляем .meta и вычитаем квоту из памяти.
+		if c.mem != nil {
+			c.mem.Remove(sha)
 		}
-		// Чистим Redis-ключи, чтобы не оставалось «сирот».
-		if c.owners != nil {
-			_ = c.owners.Delete(sha)
-		}
-		if c.access != nil {
-			_ = c.access.Delete(context.Background(), sha)
-		}
-		// Освобождаем место в квоте владельца.
-		if owner != "" && c.quota != nil {
-			_ = c.quota.Sub(context.Background(), owner, size)
+		if owner == "" {
+			log.Printf("media cleanup: orphan file %s removed", sha)
 		}
 		count++
 		bytes += size

@@ -70,40 +70,47 @@ func main() {
 	}
 
 	// Media: local FS или деградация.
+	// Redis в медиа-слое не участвует: источник истины — .meta на диске,
+	// MemStore — его in-memory зеркало (владелец, чаты, квота).
 	var mediaStore media.BlobStore
-	var mediaOwners media.OwnerStore
-	var mediaAccess media.AccessStore
 	var mediaMeta media.MetaStore
-	var mediaQuota media.QuotaStore
+	var mediaMem *media.MemStore
 	if local, err := media.NewLocalBlobStore(cfg.Media.Root); err != nil {
 		log.Printf("media unavailable: %v (degraded mode)", err)
 		mediaStore = media.NewNoopBlobStore()
-		mediaOwners = media.NewNoopOwnerStore()
-		mediaAccess = media.NewNoopAccessStore()
 		mediaMeta = media.NewNoopMetaStore()
-		mediaQuota = media.NewNoopQuotaStore()
 	} else {
 		mediaStore = local
-		// Метаданные на диске — источник истины (переживают потерю Redis).
-		mediaMeta = media.NewDiskMetaStore(cfg.Media.Root)
-		if rdb != nil {
-			mediaOwners = media.NewRedisOwnerStore(rdb, cfg.Media.TTLHours)
-			mediaAccess = media.NewRedisAccessStore(rdb, cfg.Media.TTLHours)
-			mediaQuota = media.NewRedisQuotaStore(rdb)
+		diskMeta := media.NewDiskMetaStore(cfg.Media.Root)
+		mediaMeta = diskMeta
+		// Сверка диска при старте (синхронно, до открытия порта):
+		// файл без .meta → .meta с пустым владельцем; .meta без файла → удалить.
+		orphanFiles, orphanMetas, err := diskMeta.Repair()
+		if err != nil {
+			log.Printf("media repair: %v", err)
+		}
+		if orphanFiles > 0 || orphanMetas > 0 {
+			log.Printf("media repair: %d orphan files, %d orphan metas", orphanFiles, orphanMetas)
+		}
+		// MemStore строится из .meta — после этого медиа готово к работе.
+		mem, err := media.NewMemStore(diskMeta)
+		if err != nil {
+			log.Printf("media memstore: %v (degraded mode)", err)
+			mediaStore = media.NewNoopBlobStore()
+			mediaMeta = media.NewNoopMetaStore()
 		} else {
-			mediaOwners = media.NewNoopOwnerStore()
-			mediaAccess = media.NewNoopAccessStore()
-			mediaQuota = media.NewNoopQuotaStore()
+			mediaMem = mem
+			blobs, owners, total := mem.Stats()
+			log.Printf("media: %d blobs, %d owners, %d MB total", blobs, owners, total/(1024*1024))
 		}
 	}
 
 	// Фоновая очистка blob'ов по TTL (по mtime файла).
 	cleanerCtx, cleanerCancel := context.WithCancel(context.Background())
 	defer cleanerCancel()
-	if mediaStore.Available() {
+	if mediaStore.Available() && mediaMem != nil {
 		cleaner := media.NewCleaner(mediaStore, cfg.Media.Root,
-			cfg.Media.TTLHours, cfg.Media.CleanupIntervalMin,
-			mediaOwners, mediaAccess, mediaMeta, mediaQuota)
+			cfg.Media.TTLHours, cfg.Media.CleanupIntervalMin, mediaMem)
 		go cleaner.Run(cleanerCtx)
 	}
 
@@ -126,8 +133,7 @@ func main() {
 		RateLimit:      rl,
 		Config:         cfg,
 		Logger:         logg,
-		MediaAccess:    mediaAccess,
-		MediaMeta:      mediaMeta,
+		Media:          mediaMem,
 	})
 
 	upgrader := websocket.Upgrader{
@@ -165,15 +171,13 @@ func main() {
 
 	// Media HTTP endpoints.
 	mh := &media.Handlers{
-		Store:  mediaStore,
-		Owners: mediaOwners,
-		Access: mediaAccess,
-		Meta:   mediaMeta,
-		Quota:  mediaQuota,
-		RL:     rl,
-		Users:  users,
-		Chats:  chatsRepo,
-		Cfg:    cfg,
+		Store: mediaStore,
+		Mem:   mediaMem,
+		Meta:  mediaMeta,
+		RL:    rl,
+		Users: users,
+		Chats: chatsRepo,
+		Cfg:   cfg,
 	}
 	http.HandleFunc("/media", mh.Upload)
 	http.HandleFunc("/media/", func(w http.ResponseWriter, r *http.Request) {

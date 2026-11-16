@@ -1,7 +1,6 @@
 package media
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -18,15 +17,13 @@ import (
 )
 
 type Handlers struct {
-	Store  BlobStore
-	Owners OwnerStore
-	Access AccessStore
-	Meta   MetaStore
-	Quota  QuotaStore
-	RL     *ratelimit.Limiter
-	Users  *auth.Users
-	Chats  *chats.Repo
-	Cfg    *config.Config
+	Store BlobStore
+	Mem   *MemStore // in-memory зеркало .meta (владелец, чаты, квота)
+	Meta  MetaStore
+	RL    *ratelimit.Limiter
+	Users *auth.Users
+	Chats *chats.Repo
+	Cfg   *config.Config
 }
 
 func (h *Handlers) available(w http.ResponseWriter) bool {
@@ -83,13 +80,9 @@ func (h *Handlers) Upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Квота: проверяем ДО записи, но только если blob новый (дедуп не тратит место).
-	// Владелец определяется по .meta на диске (источник истины).
 	isNew := !h.Store.Exists(r.Context(), sha)
-	if isNew && h.Quota != nil && h.Cfg.Media.QuotaMB > 0 {
-		used, err := h.Quota.Get(r.Context(), clientID)
-		if err != nil {
-			log.Printf("media quota get %s: %v", clientID, err)
-		}
+	if isNew && h.Mem != nil && h.Cfg.Media.QuotaMB > 0 {
+		used := h.Mem.Quota(clientID)
 		limit := int64(h.Cfg.Media.QuotaMB) * 1024 * 1024
 		if used+int64(len(body)) > limit {
 			http.Error(w, "quota exceeded", http.StatusInsufficientStorage)
@@ -101,20 +94,13 @@ func (h *Handlers) Upload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "store error", http.StatusInternalServerError)
 		return
 	}
-	// Метаданные на диске — источник истины (переживают потерю Redis).
-	if h.Meta != nil {
-		if _, err := h.Meta.SetOwnerIfAbsent(sha, clientID, int64(len(body))); err != nil {
+	// Метаданные на диске — источник истины; MemStore обновляется вместе с ними.
+	if h.Mem != nil {
+		assigned, err := h.Mem.SetOwnerIfAbsent(sha, clientID, int64(len(body)))
+		if err != nil {
 			log.Printf("media meta owner %s: %v", sha, err)
-		}
-	}
-	owner, _ := h.Owners.SetIfAbsent(sha, clientID)
-	if owner {
-		log.Printf("media owner %s = %s", sha, clientID)
-		// Учитываем занятое место только за новый blob.
-		if isNew && h.Quota != nil {
-			if err := h.Quota.Add(r.Context(), clientID, int64(len(body))); err != nil {
-				log.Printf("media quota add %s: %v", clientID, err)
-			}
+		} else if assigned {
+			log.Printf("media owner %s = %s", sha, clientID)
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -157,7 +143,7 @@ func (h *Handlers) Download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Проверка: clientID — владелец blob'а или участник чата, где он упомянут.
-	if !h.canAccess(r.Context(), clientID, sha) {
+	if !h.canAccess(clientID, sha) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -165,6 +151,13 @@ func (h *Handlers) Download(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "get error", http.StatusInternalServerError)
 		return
+	}
+	// «Кто читает — тот и продлевает»: скачивание обновляет mtime,
+	// чтобы janitor не удалил файл, который ещё нужен.
+	if h.Cfg != nil && h.Cfg.Media.Root != "" {
+		if err := touchFile(h.Cfg.Media.Root, sha, time.Now()); err != nil {
+			log.Printf("media touch on download %s: %v", sha, err)
+		}
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	_, _ = w.Write(data)
@@ -186,8 +179,7 @@ func (h *Handlers) Touch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "sha256 required", http.StatusBadRequest)
 		return
 	}
-	ok2, err := h.Owners.Touch(path, clientID)
-	if err != nil || !ok2 {
+	if h.Mem == nil || h.Mem.Owner(path) != clientID {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -195,40 +187,26 @@ func (h *Handlers) Touch(w http.ResponseWriter, r *http.Request) {
 	if h.Cfg != nil && h.Cfg.Media.Root != "" {
 		if err := touchFile(h.Cfg.Media.Root, path, time.Now()); err != nil {
 			log.Printf("media touch %s: %v", path, err)
+			http.Error(w, "touch error", http.StatusServiceUnavailable)
+			return
 		}
 	}
 	w.WriteHeader(http.StatusOK)
 }
 
 // canAccess — владелец blob'а всегда может; остальные — если clientID
-// состоит хотя бы в одном чате, где blob упомянут (индекс media_chats:{sha}).
-// Blob хранится один раз по sha256, но может быть отправлен в несколько чатов.
-func (h *Handlers) canAccess(ctx context.Context, clientID, sha string) bool {
-	// 1. Быстрый путь — Redis-кэш.
-	owner, _ := h.Owners.GetOwner(sha)
-	if owner == clientID {
+// состоит хотя бы в одном чате, где blob упомянут. Всё берётся из MemStore,
+// который построен из .meta (источник истины).
+func (h *Handlers) canAccess(clientID, sha string) bool {
+	if h.Mem == nil {
+		return false
+	}
+	if h.Mem.Owner(sha) == clientID {
 		return true
 	}
-	var chatIDs []string
-	if h.Access != nil {
-		chatIDs, _ = h.Access.Chats(ctx, sha)
-	}
-	for _, cid := range chatIDs {
+	for _, cid := range h.Mem.Chats(sha) {
 		if h.Chats.IsMember(cid, clientID) {
 			return true
-		}
-	}
-	// 2. Fallback — .meta на диске (источник истины при потере Redis).
-	if h.Meta != nil {
-		if m, ok, err := h.Meta.Get(sha); err == nil && ok {
-			if m.Owner == clientID {
-				return true
-			}
-			for _, cid := range m.Chats {
-				if h.Chats.IsMember(cid, clientID) {
-					return true
-				}
-			}
 		}
 	}
 	return false
