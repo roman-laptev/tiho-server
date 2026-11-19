@@ -334,6 +334,110 @@ func (h *Hub) OnAck(c Conn, f *protocol.AckFrame) {
 	}
 }
 
+// OnMsgCancel отменяет недоставленное сообщение: выдёргивает его из буфера
+// получателей. Если сообщение уже ушло хотя бы одному получателю — ничего
+// не чистим и отвечаем already_delivered: отправитель не управляет данными,
+// которые получатель уже получил (PROTOCOL.md §4.5).
+func (h *Hub) OnMsgCancel(c Conn, f *protocol.MsgCancelFrame) {
+	from := c.ClientID()
+
+	if f.ClientMsgID == "" {
+		h.sendError(c, protocol.ErrBadRequest, &protocol.Ref{ChatID: f.ChatID})
+		return
+	}
+	chat, ok := h.deps.Chats.Get(f.ChatID)
+	if !ok {
+		h.sendError(c, protocol.ErrUnknownChat, &protocol.Ref{ChatID: f.ChatID, ClientMsgID: f.ClientMsgID})
+		return
+	}
+	if !h.deps.Chats.IsMember(f.ChatID, from) {
+		h.sendError(c, protocol.ErrNotAMember, &protocol.Ref{ChatID: f.ChatID, ClientMsgID: f.ClientMsgID})
+		return
+	}
+
+	reply := func(status string) {
+		h.sendToConn(c, protocol.MsgCancelResultFrame{
+			Type:        "msg_cancel_result",
+			ChatID:      f.ChatID,
+			ClientMsgID: f.ClientMsgID,
+			Status:      status,
+		})
+	}
+
+	if !h.deps.Buffer.Available() {
+		// Без буфера сообщение никому не откладывалось — отменять нечего.
+		reply("not_found")
+		return
+	}
+
+	sr, found := h.deps.Buffer.Seen(c.Context(), from, f.ClientMsgID)
+	if !found {
+		reply("not_found")
+		return
+	}
+
+	// Снимок «кому ушло» на момент первого msg. Если снимка нет (старый
+	// формат записи в Redis) — консервативно считаем, что ушло.
+	delivered := len(sr.Recipients) == 0
+	// alreadyCancelled — сообщение уже отменяли (seen перезаписан на
+	// статус "cancelled"): повторная отмена идемпотентна.
+	alreadyCancelled := false
+	if !delivered {
+		var saved []protocol.Recipient
+		if err := json.Unmarshal(sr.Recipients, &saved); err == nil {
+			allCancelled := len(saved) > 0
+			for _, r := range saved {
+				if r.Status == "delivered" {
+					delivered = true
+					break
+				}
+				if r.Status != "cancelled" {
+					allCancelled = false
+				}
+			}
+			alreadyCancelled = !delivered && allCancelled
+		} else {
+			delivered = true
+		}
+	}
+	if delivered {
+		reply("already_delivered")
+		return
+	}
+	if alreadyCancelled {
+		// Уже отменено ранее — повторно чистить нечего.
+		reply("cancelled")
+		return
+	}
+
+	// Никому не ушло — чистим буфер у всех получателей.
+	for _, r := range chat.Members {
+		if r == from {
+			continue
+		}
+		if err := h.deps.Buffer.Remove(c.Context(), r, f.ChatID, sr.Seq); err != nil {
+			log.Printf("msg_cancel remove %s seq=%d: %v", r, sr.Seq, err)
+		}
+	}
+
+	// Перезаписываем seen: повторный msg с тем же client_msg_id не должен
+	// воскресить отменённое сообщение.
+	cancelled := make([]protocol.Recipient, 0, len(chat.Members)-1)
+	for _, r := range chat.Members {
+		if r == from {
+			continue
+		}
+		cancelled = append(cancelled, protocol.Recipient{ClientID: r, Status: "cancelled"})
+	}
+	recBytes, _ := json.Marshal(cancelled)
+	_ = h.deps.Buffer.MarkSeen(c.Context(), from, f.ClientMsgID, buffer.SeenResult{
+		Seq:        sr.Seq,
+		Recipients: recBytes,
+	})
+
+	reply("cancelled")
+}
+
 func (h *Hub) OnRead(c Conn, f *protocol.ReadFrame) {
 	from := c.ClientID()
 	now := time.Now().UnixMilli()

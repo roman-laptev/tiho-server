@@ -392,6 +392,148 @@ func TestBufferFullGlobal(t *testing.T) {
 	}
 }
 
+// TestMsgCancelOffline: получатель offline → cancelled, из буфера сообщение
+// выдернуто (при подключении получатель его не получит).
+func TestMsgCancelOffline(t *testing.T) {
+	srv, _, _, _ := redisTestServer(t)
+
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	if err := alice.Auth("alice-secret"); err != nil {
+		t.Fatalf("alice auth: %v", err)
+	}
+	ok, err := alice.DecodeAuthOK()
+	if err != nil {
+		t.Fatalf("alice auth_ok: %v", err)
+	}
+	chat := ok.Chats[0].ChatID
+
+	if err := alice.SendMsg(chat, "cancel-offline-1", "to be cancelled"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	result, err := alice.DecodeMsgResult()
+	if err != nil {
+		t.Fatalf("msg_result: %v", err)
+	}
+	if len(result.Recipients) != 1 || result.Recipients[0].Status != "queued" {
+		t.Fatalf("recipients = %+v (want queued)", result.Recipients)
+	}
+
+	if err := alice.SendMsgCancel(chat, "cancel-offline-1"); err != nil {
+		t.Fatalf("msg_cancel: %v", err)
+	}
+	cr, err := alice.DecodeMsgCancelResult()
+	if err != nil {
+		t.Fatalf("msg_cancel_result: %v", err)
+	}
+	if cr.Status != "cancelled" {
+		t.Fatalf("status = %q, want cancelled", cr.Status)
+	}
+
+	// Повторная отмена идемпотентна — снова cancelled.
+	if err := alice.SendMsgCancel(chat, "cancel-offline-1"); err != nil {
+		t.Fatalf("msg_cancel #2: %v", err)
+	}
+	cr2, err := alice.DecodeMsgCancelResult()
+	if err != nil {
+		t.Fatalf("msg_cancel_result #2: %v", err)
+	}
+	if cr2.Status != "cancelled" {
+		t.Fatalf("status #2 = %q, want cancelled (idempotent)", cr2.Status)
+	}
+
+	// Получатель подключается — отменённого сообщения в буфере нет.
+	bob := mustDial(t, srv.URL)
+	defer bob.Close()
+	if err := bob.Auth("bob-secret"); err != nil {
+		t.Fatalf("bob auth: %v", err)
+	}
+	if _, err := bob.DecodeAuthOK(); err != nil {
+		t.Fatalf("bob auth_ok: %v", err)
+	}
+	if err := bob.WaitNoFrame("msg", 300*time.Millisecond); err != nil {
+		t.Fatalf("bob got cancelled msg: %v", err)
+	}
+}
+
+// TestMsgCancelDelivered: получатель online → already_delivered, буфер не
+// трогаем, сообщение у получателя остаётся.
+func TestMsgCancelDelivered(t *testing.T) {
+	srv, _, _, _ := redisTestServer(t)
+
+	bob := mustDial(t, srv.URL)
+	defer bob.Close()
+	if err := bob.Auth("bob-secret"); err != nil {
+		t.Fatalf("bob auth: %v", err)
+	}
+	if _, err := bob.DecodeAuthOK(); err != nil {
+		t.Fatalf("bob auth_ok: %v", err)
+	}
+
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	if err := alice.Auth("alice-secret"); err != nil {
+		t.Fatalf("alice auth: %v", err)
+	}
+	ok, err := alice.DecodeAuthOK()
+	if err != nil {
+		t.Fatalf("alice auth_ok: %v", err)
+	}
+	chat := ok.Chats[0].ChatID
+
+	if err := alice.SendMsg(chat, "cancel-delivered-1", "already there"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	result, err := alice.DecodeMsgResult()
+	if err != nil {
+		t.Fatalf("msg_result: %v", err)
+	}
+	if len(result.Recipients) != 1 || result.Recipients[0].Status != "delivered" {
+		t.Fatalf("recipients = %+v (want delivered)", result.Recipients)
+	}
+	if _, err := bob.DecodeMsg(); err != nil {
+		t.Fatalf("bob msg: %v", err)
+	}
+
+	if err := alice.SendMsgCancel(chat, "cancel-delivered-1"); err != nil {
+		t.Fatalf("msg_cancel: %v", err)
+	}
+	cr, err := alice.DecodeMsgCancelResult()
+	if err != nil {
+		t.Fatalf("msg_cancel_result: %v", err)
+	}
+	if cr.Status != "already_delivered" {
+		t.Fatalf("status = %q, want already_delivered", cr.Status)
+	}
+}
+
+// TestMsgCancelNotFound: неизвестный client_msg_id → not_found.
+func TestMsgCancelNotFound(t *testing.T) {
+	srv, _, _, _ := redisTestServer(t)
+
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	if err := alice.Auth("alice-secret"); err != nil {
+		t.Fatalf("alice auth: %v", err)
+	}
+	ok, err := alice.DecodeAuthOK()
+	if err != nil {
+		t.Fatalf("alice auth_ok: %v", err)
+	}
+	chat := ok.Chats[0].ChatID
+
+	if err := alice.SendMsgCancel(chat, "never-sent"); err != nil {
+		t.Fatalf("msg_cancel: %v", err)
+	}
+	cr, err := alice.DecodeMsgCancelResult()
+	if err != nil {
+		t.Fatalf("msg_cancel_result: %v", err)
+	}
+	if cr.Status != "not_found" {
+		t.Fatalf("status = %q, want not_found", cr.Status)
+	}
+}
+
 func TestReadHWMPersisted(t *testing.T) {
 	srv, _, bobID, chat := redisTestServer(t)
 

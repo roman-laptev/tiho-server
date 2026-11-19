@@ -2,7 +2,6 @@ package protocol
 
 import "encoding/json"
 
-
 const ProtoVersion = 1
 
 // ---- Клиент → сервер ----
@@ -26,14 +25,14 @@ type ForwardedFrom struct {
 }
 
 type MsgFrame struct {
-	Type          string         `json:"type"`
-	ChatID        string         `json:"chat_id"`
-	ClientMsgID   string         `json:"client_msg_id"`
-	Enc           string         `json:"enc"`
-	Payload       string         `json:"payload"`
-	ClientTS      int64          `json:"client_ts"`
-	ReplyTo       *ReplyTo       `json:"reply_to,omitempty"`
-	ForwardedFrom *ForwardedFrom `json:"forwarded_from,omitempty"`
+	Type          string          `json:"type"`
+	ChatID        string          `json:"chat_id"`
+	ClientMsgID   string          `json:"client_msg_id"`
+	Enc           string          `json:"enc"`
+	Payload       string          `json:"payload"`
+	ClientTS      int64           `json:"client_ts"`
+	ReplyTo       *ReplyTo        `json:"reply_to,omitempty"`
+	ForwardedFrom *ForwardedFrom  `json:"forwarded_from,omitempty"`
 	Media         json.RawMessage `json:"media,omitempty"`
 }
 
@@ -41,6 +40,23 @@ type AckFrame struct {
 	Type   string `json:"type"`
 	ChatID string `json:"chat_id"`
 	Seq    int64  `json:"seq"`
+}
+
+// MsgCancelFrame — отмена недоставленного сообщения (PROTOCOL.md §4.5).
+// Отменяет только то, что ещё лежит в буфере сервера.
+type MsgCancelFrame struct {
+	Type        string `json:"type"`
+	ChatID      string `json:"chat_id"`
+	ClientMsgID string `json:"client_msg_id"`
+}
+
+// MsgCancelResultFrame — ответ отправителю на msg_cancel.
+// status: "cancelled" | "already_delivered" | "not_found".
+type MsgCancelResultFrame struct {
+	Type        string `json:"type"`
+	ChatID      string `json:"chat_id"`
+	ClientMsgID string `json:"client_msg_id"`
+	Status      string `json:"status"`
 }
 
 type ReadFrame struct {
@@ -129,17 +145,17 @@ type Recipient struct {
 }
 
 type MsgOutFrame struct {
-	Type          string         `json:"type"`
-	ChatID        string         `json:"chat_id"`
-	Seq           int64          `json:"seq"`
-	From          string         `json:"from"`
-	ClientMsgID   string         `json:"client_msg_id"`
-	Enc           string         `json:"enc"`
-	Payload       string         `json:"payload"`
-	ClientTS      int64          `json:"client_ts"`
-	ServerTS      int64          `json:"server_ts"`
-	ReplyTo       *ReplyTo       `json:"reply_to,omitempty"`
-	ForwardedFrom *ForwardedFrom `json:"forwarded_from,omitempty"`
+	Type          string          `json:"type"`
+	ChatID        string          `json:"chat_id"`
+	Seq           int64           `json:"seq"`
+	From          string          `json:"from"`
+	ClientMsgID   string          `json:"client_msg_id"`
+	Enc           string          `json:"enc"`
+	Payload       string          `json:"payload"`
+	ClientTS      int64           `json:"client_ts"`
+	ServerTS      int64           `json:"server_ts"`
+	ReplyTo       *ReplyTo        `json:"reply_to,omitempty"`
+	ForwardedFrom *ForwardedFrom  `json:"forwarded_from,omitempty"`
 	Media         json.RawMessage `json:"media,omitempty"`
 }
 

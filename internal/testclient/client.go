@@ -104,6 +104,28 @@ func (c *Client) SendAck(chatID string, seq int64) error {
 	})
 }
 
+// SendMsgCancel отправляет msg_cancel-кадр (отмена недоставленного).
+func (c *Client) SendMsgCancel(chatID, clientMsgID string) error {
+	return c.SendRaw(protocol.MsgCancelFrame{
+		Type:        "msg_cancel",
+		ChatID:      chatID,
+		ClientMsgID: clientMsgID,
+	})
+}
+
+// DecodeMsgCancelResult декодирует msg_cancel_result.
+func (c *Client) DecodeMsgCancelResult() (*protocol.MsgCancelResultFrame, error) {
+	raw, err := c.Wait("msg_cancel_result")
+	if err != nil {
+		return nil, err
+	}
+	var f protocol.MsgCancelResultFrame
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
 // SendRead отправляет read-кадр.
 func (c *Client) SendRead(chatID string, upTo int64) error {
 	return c.SendRaw(protocol.ReadFrame{

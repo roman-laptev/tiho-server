@@ -94,6 +94,9 @@ func (l *Limiter) Allow(clientID, action string) bool {
 	switch action {
 	case "msg":
 		rate, burst = l.cfg.MsgPerSec, l.cfg.MsgBurst
+	case "msg_cancel":
+		// Отмена — редкая операция, но лимит нужен, чтобы не спамили.
+		rate, burst = l.cfg.MsgPerSec, l.cfg.MsgBurst
 	case "ack":
 		rate, burst = l.cfg.AckPerSec, l.cfg.AckBurst
 	case "read":

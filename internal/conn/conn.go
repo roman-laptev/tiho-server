@@ -218,6 +218,17 @@ func (c *Conn) ReadLoop() {
 				continue
 			}
 			c.hub.OnAck(c, &f)
+		case "msg_cancel":
+			var f protocol.MsgCancelFrame
+			if err := json.Unmarshal(data, &f); err != nil {
+				c.sendError(protocol.ErrBadRequest, nil, 0)
+				continue
+			}
+			if !c.hub.RateLimit().Allow(from, "msg_cancel") {
+				c.sendError(protocol.ErrRateLimited, nil, 0)
+				continue
+			}
+			c.hub.OnMsgCancel(c, &f)
 		case "read":
 			var f protocol.ReadFrame
 			if err := json.Unmarshal(data, &f); err != nil {
