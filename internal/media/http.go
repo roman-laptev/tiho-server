@@ -13,6 +13,7 @@ import (
 	"messenger/internal/auth"
 	"messenger/internal/chats"
 	"messenger/internal/config"
+	"messenger/internal/profile"
 	"messenger/internal/ratelimit"
 )
 
@@ -24,6 +25,12 @@ type Handlers struct {
 	Users *auth.Users
 	Chats *chats.Repo
 	Cfg   *config.Config
+	// Avatars — хранилище аватарок (может быть nil — аватарки отключены).
+	Avatars *AvatarStore
+	// Profiles — профили (для сохранения avatar_version). Может быть nil.
+	Profiles *profile.Store
+	// OnAvatarChanged — колбэк после смены аватарки (рассылка кадра profile).
+	OnAvatarChanged func(clientID, version string)
 }
 
 func (h *Handlers) available(w http.ResponseWriter) bool {
@@ -215,4 +222,125 @@ func (h *Handlers) canAccess(clientID, sha string) bool {
 func verifySHA256(body []byte, want string) bool {
 	sum := sha256.Sum256(body)
 	return hex.EncodeToString(sum[:]) == want
+}
+
+// PUT /avatar (тело — сырые байты JPEG, квадрат, ≤ 256 KB).
+// Сохраняет аватарку, обновляет avatar_version в профиле и рассылает
+// кадр profile участникам чатов. PROTOCOL.md §4.9.6.
+func (h *Handlers) UploadAvatar(w http.ResponseWriter, r *http.Request) {
+	if h.Avatars == nil {
+		http.Error(w, "avatars unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	clientID, ok := h.auth(r)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	// Rate limit: 3/мин на пользователя.
+	if h.RL != nil && !h.RL.Allow(clientID, "avatar_upload") {
+		http.Error(w, "too many uploads", http.StatusTooManyRequests)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, MaxAvatarBytes+1))
+	if err != nil {
+		http.Error(w, "read body", http.StatusBadRequest)
+		return
+	}
+	if err := ValidateAvatar(body); err != nil {
+		switch err {
+		case ErrAvatarTooLarge:
+			http.Error(w, "avatar too large", http.StatusRequestEntityTooLarge)
+		case ErrAvatarNotSquare:
+			http.Error(w, "avatar must be square", http.StatusBadRequest)
+		default:
+			http.Error(w, "avatar must be jpeg", http.StatusBadRequest)
+		}
+		return
+	}
+	sum := sha256.Sum256(body)
+	version := hex.EncodeToString(sum[:])
+	if err := h.Avatars.Put(r.Context(), version, body); err != nil {
+		log.Printf("avatar put %s: %v", version, err)
+		http.Error(w, "store error", http.StatusInternalServerError)
+		return
+	}
+	if h.Profiles != nil {
+		if err := h.Profiles.SetAvatarVersion(clientID, version); err != nil {
+			log.Printf("avatar profile save %s: %v", clientID, err)
+			http.Error(w, "profile save error", http.StatusInternalServerError)
+			return
+		}
+	}
+	// Рассылка кадра profile участникам чатов (вне HTTP-ответа не блокируем).
+	if h.OnAvatarChanged != nil {
+		h.OnAvatarChanged(clientID, version)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"avatar_version": version,
+	})
+}
+
+// GET /avatar/{sha256} — скачивание аватарки.
+// Доступ: владелец версии (свой профиль) или участник общего с ним чата.
+// Аватарки не регистрируются в MemStore, поэтому проверка идёт по профилям.
+func (h *Handlers) DownloadAvatar(w http.ResponseWriter, r *http.Request) {
+	if h.Avatars == nil {
+		http.Error(w, "avatars unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	clientID, ok := h.auth(r)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	sha := strings.TrimPrefix(r.URL.Path, "/avatar/")
+	if len(sha) != 64 {
+		http.Error(w, "sha256 required", http.StatusBadRequest)
+		return
+	}
+	if !h.Avatars.Exists(r.Context(), sha) {
+		http.NotFound(w, r)
+		return
+	}
+	if !h.canAccessAvatar(clientID, sha) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	data, err := h.Avatars.Get(r.Context(), sha)
+	if err != nil {
+		http.Error(w, "get error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	_, _ = w.Write(data)
+}
+
+// canAccessAvatar — владелец версии или участник общего с ним чата.
+func (h *Handlers) canAccessAvatar(clientID, sha string) bool {
+	if h.Profiles == nil || h.Chats == nil {
+		return false
+	}
+	// Ищем владельца версии среди профилей.
+	owner := ""
+	for id, p := range h.Profiles.All() {
+		if p.AvatarVersion == sha {
+			owner = id
+			break
+		}
+	}
+	if owner == "" {
+		return false
+	}
+	if owner == clientID {
+		return true
+	}
+	// Общий чат: любой чат владельца, где состоит и запрашивающий.
+	for _, cid := range h.Chats.ChatsFor(owner) {
+		if h.Chats.IsMember(cid, clientID) {
+			return true
+		}
+	}
+	return false
 }

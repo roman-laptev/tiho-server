@@ -262,6 +262,17 @@ func (c *Conn) ReadLoop() {
 				continue
 			}
 			c.hub.OnPresenceQuery(c, &f)
+		case "profile_update":
+			var f protocol.ProfileUpdateFrame
+			if err := json.Unmarshal(data, &f); err != nil {
+				c.sendError(protocol.ErrBadRequest, nil, 0)
+				continue
+			}
+			if !c.hub.RateLimit().Allow(from, "profile_update") {
+				c.sendError(protocol.ErrRateLimited, nil, 0)
+				continue
+			}
+			c.hub.OnProfileUpdate(c, &f)
 		case "pong":
 		default:
 			c.sendError(protocol.ErrBadRequest, nil, 0)

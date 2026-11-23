@@ -21,6 +21,7 @@ import (
 	"messenger/internal/conn"
 	"messenger/internal/hub"
 	"messenger/internal/logger"
+	"messenger/internal/profile"
 	"messenger/internal/protocol"
 	"messenger/internal/ratelimit"
 	"messenger/internal/readstore"
@@ -70,6 +71,8 @@ func testServerWithReadStore(t *testing.T, rs readstore.ReadStore) (*httptest.Se
 			ReadBurst:             10,
 			PresencePerSec:        2,
 			PresenceBurst:         5,
+			ProfilePerMin:         60,
+			ProfileBurst:          10,
 			PreAuthConnsPerMin:    1000,
 			PreAuthBurst:          100,
 			MaxUnauthSocketsPerIP: 100,
@@ -79,6 +82,11 @@ func testServerWithReadStore(t *testing.T, rs readstore.ReadStore) (*httptest.Se
 	}
 
 	rl := ratelimit.New(cfg.RateLimit)
+	// Профили — во временном файле, чтобы тесты не трогали рабочий profiles.json.
+	profiles, err := profile.Open(t.TempDir() + "/profiles.json")
+	if err != nil {
+		t.Fatalf("profiles: %v", err)
+	}
 	h := hub.New(hub.Deps{
 		Users:          users,
 		Chats:          chatsRepo,
@@ -89,6 +97,7 @@ func testServerWithReadStore(t *testing.T, rs readstore.ReadStore) (*httptest.Se
 		RateLimit:      rl,
 		Config:         cfg,
 		Logger:         logger.New(false),
+		Profiles:       profiles,
 	})
 
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
@@ -109,6 +118,78 @@ func testServerWithReadStore(t *testing.T, rs readstore.ReadStore) (*httptest.Se
 		srv.Close()
 	})
 	return srv, h
+}
+
+// testServerWithProfiles — как testServer, но возвращает и Store профилей
+// (нужно для проверки рассылки profile после смены аватарки).
+func testServerWithProfiles(t *testing.T) (*httptest.Server, *hub.Hub, *profile.Store) {
+	t.Helper()
+
+	users, err := auth.LoadUsers(writeTempFile(t, "users.json", `[
+		{"client_id":"alice","secret":"alice-secret"},
+		{"client_id":"bob","secret":"bob-secret"}
+	]`))
+	if err != nil {
+		t.Fatalf("users: %v", err)
+	}
+	chatsRepo, err := chats.Load(writeTempFile(t, "chats.json", `[
+		{"chat_id":"dm:alice:bob","members":["alice","bob"]}
+	]`))
+	if err != nil {
+		t.Fatalf("chats: %v", err)
+	}
+
+	cfg := &config.Config{
+		RateLimit: ratelimit.Config{
+			MsgPerSec: 10, MsgBurst: 20,
+			AckPerSec: 20, AckBurst: 50,
+			ReadPerSec: 5, ReadBurst: 10,
+			PresencePerSec: 2, PresenceBurst: 5,
+			ProfilePerMin: 60, ProfileBurst: 10,
+			PreAuthConnsPerMin:    1000,
+			PreAuthBurst:          100,
+			MaxUnauthSocketsPerIP: 100,
+			MaxTotalConns:         1000,
+			MaxFrameBytes:         131072,
+		},
+	}
+
+	rl := ratelimit.New(cfg.RateLimit)
+	profiles, err := profile.Open(t.TempDir() + "/profiles.json")
+	if err != nil {
+		t.Fatalf("profiles: %v", err)
+	}
+	h := hub.New(hub.Deps{
+		Users:          users,
+		Chats:          chatsRepo,
+		Seq:            seq.NewStore(),
+		Buffer:         buffer.NewNoopMsgBuffer(),
+		ReactionBuffer: buffer.NewNoopReactionBuffer(),
+		ReadStore:      readstore.NewNoopReadStore(),
+		RateLimit:      rl,
+		Config:         cfg,
+		Logger:         logger.New(false),
+		Profiles:       profiles,
+	})
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		c := conn.New(ws, h, cfg, "127.0.0.1")
+		go c.WriteLoop()
+		c.ReadLoop()
+	})
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(func() {
+		h.Shutdown()
+		srv.Close()
+	})
+	return srv, h, profiles
 }
 
 func writeTempFile(t *testing.T, name, content string) string {
@@ -393,6 +474,132 @@ func TestReadResultUpToIsHWM(t *testing.T) {
 	if second.UpTo != msg.Seq {
 		t.Fatalf("second read_result.up_to = %d, want %d (hwm не откатывается)",
 			second.UpTo, msg.Seq)
+	}
+}
+
+// TestProfileUpdate — смена отображаемого имени: отправитель получает
+// profile_update_result, участник общего чата — кадр profile, а при
+// следующем auth_ok профиль приходит в profiles (PROTOCOL.md §4.9).
+func TestProfileUpdate(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	bob := mustDial(t, srv.URL)
+	defer bob.Close()
+	authBoth(t, alice, bob)
+
+	if err := alice.SendRaw(map[string]any{
+		"type":         "profile_update",
+		"display_name": "  Алиса  ",
+	}); err != nil {
+		t.Fatalf("send profile_update: %v", err)
+	}
+
+	// Отправителю — результат с нормализованным именем.
+	raw, err := alice.Wait("profile_update_result")
+	if err != nil {
+		t.Fatalf("profile_update_result: %v", err)
+	}
+	var res protocol.ProfileUpdateResultFrame
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatalf("unmarshal result: %v", err)
+	}
+	if res.Status != "ok" || res.DisplayName != "Алиса" {
+		t.Fatalf("result = %+v", res)
+	}
+
+	// Участнику общего чата — кадр profile.
+	raw, err = bob.Wait("profile")
+	if err != nil {
+		t.Fatalf("bob profile: %v", err)
+	}
+	var pf protocol.ProfileFrame
+	if err := json.Unmarshal(raw, &pf); err != nil {
+		t.Fatalf("unmarshal profile: %v", err)
+	}
+	if pf.ClientID != aliceID || pf.DisplayName != "Алиса" {
+		t.Fatalf("profile = %+v", pf)
+	}
+
+	// Новое подключение bob видит профиль alice в auth_ok.profiles.
+	bob2 := mustDial(t, srv.URL)
+	defer bob2.Close()
+	if err := bob2.Auth(bobToken); err != nil {
+		t.Fatalf("bob2 auth: %v", err)
+	}
+	ok, err := bob2.DecodeAuthOK()
+	if err != nil {
+		t.Fatalf("bob2 auth_ok: %v", err)
+	}
+	found := false
+	for _, p := range ok.Profiles {
+		if p.ClientID == aliceID && p.DisplayName == "Алиса" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("auth_ok.profiles = %+v, want alice/Алиса", ok.Profiles)
+	}
+}
+
+// TestBroadcastProfile — после смены avatar_version в профиле рассылка
+// кадра profile доходит до участника общего чата (используется PUT /avatar).
+func TestBroadcastProfile(t *testing.T) {
+	srv, h, profiles := testServerWithProfiles(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	bob := mustDial(t, srv.URL)
+	defer bob.Close()
+	authBoth(t, alice, bob)
+
+	// Имитируем сохранение аватарки: версия в профиле + рассылка.
+	if err := profiles.SetAvatarVersion(aliceID, "abc123"); err != nil {
+		t.Fatalf("set avatar version: %v", err)
+	}
+	h.BroadcastProfile(aliceID)
+
+	raw, err := bob.Wait("profile")
+	if err != nil {
+		t.Fatalf("bob profile: %v", err)
+	}
+	var pf protocol.ProfileFrame
+	if err := json.Unmarshal(raw, &pf); err != nil {
+		t.Fatalf("unmarshal profile: %v", err)
+	}
+	if pf.ClientID != aliceID || pf.AvatarVersion != "abc123" {
+		t.Fatalf("profile = %+v, want alice/abc123", pf)
+	}
+}
+
+// TestProfileUpdateInvalidName — пустое имя отклоняется, кадр profile
+// участникам не рассылается.
+func TestProfileUpdateInvalidName(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	bob := mustDial(t, srv.URL)
+	defer bob.Close()
+	authBoth(t, alice, bob)
+
+	if err := alice.SendRaw(map[string]any{
+		"type":         "profile_update",
+		"display_name": "   ",
+	}); err != nil {
+		t.Fatalf("send profile_update: %v", err)
+	}
+	raw, err := alice.Wait("profile_update_result")
+	if err != nil {
+		t.Fatalf("profile_update_result: %v", err)
+	}
+	var res protocol.ProfileUpdateResultFrame
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatalf("unmarshal result: %v", err)
+	}
+	if res.Status != "invalid_name" {
+		t.Fatalf("status = %q, want invalid_name", res.Status)
+	}
+	if err := bob.WaitNoFrame("profile", 200*time.Millisecond); err != nil {
+		t.Fatalf("bob should not receive profile: %v", err)
 	}
 }
 

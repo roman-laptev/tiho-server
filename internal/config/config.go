@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 
 	"messenger/internal/buffer"
 	"messenger/internal/ratelimit"
@@ -15,6 +16,9 @@ type MediaConfig struct {
 	QuotaMB            int    `json:"quota_mb"`
 	RatePerMin         int    `json:"rate_per_min"`
 	CleanupIntervalMin int    `json:"cleanup_interval_min"`
+	// AvatarsRoot — каталог аватарок (без TTL, janitor их не трогает).
+	// По умолчанию — <root>/avatars.
+	AvatarsRoot string `json:"avatars_root"`
 }
 
 type Config struct {
@@ -22,6 +26,8 @@ type Config struct {
 	RedisAddr  string `json:"redis_addr"`
 	UsersFile  string `json:"users_file"`
 	ChatsFile  string `json:"chats_file"`
+	// ProfilesFile — файл профилей (display_name, avatar_version).
+	ProfilesFile string `json:"profiles_file"`
 
 	Buffer         buffer.Limits         `json:"buffer"`
 	ReactionBuffer buffer.ReactionLimits `json:"reaction_buffer"`
@@ -74,6 +80,28 @@ func Load() (*Config, error) {
 	// дефолт размера кадра: SetReadLimit(0) означал бы «без лимита».
 	if c.RateLimit.MaxFrameBytes <= 0 {
 		c.RateLimit.MaxFrameBytes = 128 * 1024
+	}
+	// Лимит смены отображаемого имени: 5/мин, burst 5.
+	if c.RateLimit.ProfilePerMin <= 0 {
+		c.RateLimit.ProfilePerMin = 5
+	}
+	if c.RateLimit.ProfileBurst <= 0 {
+		c.RateLimit.ProfileBurst = c.RateLimit.ProfilePerMin
+	}
+	// Лимит загрузки аватарки: 3/мин, burst 3.
+	if c.RateLimit.AvatarPerMin <= 0 {
+		c.RateLimit.AvatarPerMin = 3
+	}
+	if c.RateLimit.AvatarBurst <= 0 {
+		c.RateLimit.AvatarBurst = c.RateLimit.AvatarPerMin
+	}
+	// Каталог аватарок по умолчанию — <media.root>/avatars.
+	if c.Media.AvatarsRoot == "" && c.Media.Root != "" {
+		c.Media.AvatarsRoot = filepath.Join(c.Media.Root, "avatars")
+	}
+	// Файл профилей по умолчанию — рядом с конфигом.
+	if c.ProfilesFile == "" {
+		c.ProfilesFile = "profiles.json"
 	}
 	return &c, nil
 }

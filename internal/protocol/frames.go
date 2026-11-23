@@ -92,15 +92,45 @@ type PongFrame struct {
 	TS   int64  `json:"ts"`
 }
 
+// ProfileUpdateFrame — клиент меняет своё отображаемое имя (PROTOCOL.md §4.9).
+type ProfileUpdateFrame struct {
+	Type        string `json:"type"`
+	DisplayName string `json:"display_name"`
+}
+
 // ---- Сервер → клиент ----
 
 type AuthOKFrame struct {
-	Type         string     `json:"type"`
-	ClientID     string     `json:"client_id"`
-	ProtoVersion int        `json:"proto_version"`
-	ServerTS     int64      `json:"server_ts"`
-	Chats        []ChatView `json:"chats"`
-	ReadHWM      []ReadHWM  `json:"read_hwm"`
+	Type         string        `json:"type"`
+	ClientID     string        `json:"client_id"`
+	ProtoVersion int           `json:"proto_version"`
+	ServerTS     int64         `json:"server_ts"`
+	Chats        []ChatView    `json:"chats"`
+	ReadHWM      []ReadHWM     `json:"read_hwm"`
+	Profiles     []ProfileInfo `json:"profiles"`
+}
+
+// ProfileInfo — профиль участника чатов клиента (в auth_ok.profiles).
+type ProfileInfo struct {
+	ClientID      string `json:"client_id"`
+	DisplayName   string `json:"display_name"`
+	AvatarVersion string `json:"avatar_version"`
+}
+
+// ProfileUpdateResultFrame — ответ отправителю на profile_update.
+// status: "ok" | "invalid_name".
+type ProfileUpdateResultFrame struct {
+	Type        string `json:"type"`
+	DisplayName string `json:"display_name"`
+	Status      string `json:"status"`
+}
+
+// ProfileFrame — сервер → участникам общих чатов: профиль изменился.
+type ProfileFrame struct {
+	Type          string `json:"type"`
+	ClientID      string `json:"client_id"`
+	DisplayName   string `json:"display_name"`
+	AvatarVersion string `json:"avatar_version"`
 }
 
 type ChatView struct {

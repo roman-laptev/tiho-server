@@ -13,6 +13,7 @@ import (
 	"messenger/internal/config"
 	"messenger/internal/logger"
 	"messenger/internal/media"
+	"messenger/internal/profile"
 	"messenger/internal/protocol"
 	"messenger/internal/ratelimit"
 	"messenger/internal/readstore"
@@ -42,6 +43,8 @@ type Deps struct {
 	// Media — in-memory зеркало .meta (владелец, чаты, квота).
 	// Может быть nil (media отключено).
 	Media *media.MemStore
+	// Profiles — профили (display_name, avatar_version). Может быть nil.
+	Profiles *profile.Store
 }
 
 type Hub struct {
@@ -125,6 +128,7 @@ func (h *Hub) Auth(c Conn, f *protocol.AuthFrame) (string, bool, string) {
 		ServerTS:     now,
 		Chats:        views,
 		ReadHWM:      hwm,
+		Profiles:     h.profilesFor(clientID),
 	})
 
 	h.broadcastPresence(clientID, true, now)
@@ -546,6 +550,104 @@ func (h *Hub) OnPresenceQuery(c Conn, f *protocol.PresenceQueryFrame) {
 		Online:   online,
 		TS:       time.Now().UnixMilli(),
 	})
+}
+
+// OnProfileUpdate меняет отображаемое имя пользователя и рассылает кадр
+// profile участникам всех его чатов (включая самого пользователя).
+// PROTOCOL.md §4.9.
+func (h *Hub) OnProfileUpdate(c Conn, f *protocol.ProfileUpdateFrame) {
+	from := c.ClientID()
+
+	name, ok := profile.ValidateName(f.DisplayName)
+	if !ok {
+		h.sendToConn(c, protocol.ProfileUpdateResultFrame{
+			Type:        "profile_update_result",
+			DisplayName: "",
+			Status:      "invalid_name",
+		})
+		return
+	}
+
+	if h.deps.Profiles != nil {
+		if err := h.deps.Profiles.SetDisplayName(from, name); err != nil {
+			log.Printf("profile save %s: %v", from, err)
+			h.sendError(c, protocol.ErrBadRequest, nil)
+			return
+		}
+	}
+
+	h.sendToConn(c, protocol.ProfileUpdateResultFrame{
+		Type:        "profile_update_result",
+		DisplayName: name,
+		Status:      "ok",
+	})
+
+	// Рассылаем профиль всем участникам общих чатов (и себе — чтобы
+	// клиент обновил свою запись из одного источника).
+	h.BroadcastProfile(from)
+}
+
+// BroadcastProfile рассылает кадр profile участникам всех чатов пользователя
+// (включая его самого). Используется при смене имени и при смене аватарки.
+func (h *Hub) BroadcastProfile(clientID string) {
+	p := profile.Profile{}
+	if h.deps.Profiles != nil {
+		p = h.deps.Profiles.Get(clientID)
+	}
+	frame := protocol.ProfileFrame{
+		Type:          "profile",
+		ClientID:      clientID,
+		DisplayName:   p.DisplayName,
+		AvatarVersion: p.AvatarVersion,
+	}
+	// Сначала — самому автору: chatPeers его исключает, а без кадра
+	// клиент не узнает о новой версии аватарки/имени до перезапуска.
+	h.sendToClient(clientID, frame)
+	for _, peer := range h.chatPeers(clientID) {
+		h.sendToClient(peer, frame)
+	}
+}
+
+// chatPeers — участники всех чатов пользователя (дедуп, без него самого).
+func (h *Hub) chatPeers(clientID string) []string {
+	seen := map[string]bool{clientID: true}
+	out := make([]string, 0, 8)
+	for _, cid := range h.deps.Chats.ChatsFor(clientID) {
+		chat, ok := h.deps.Chats.Get(cid)
+		if !ok {
+			continue
+		}
+		for _, m := range chat.Members {
+			if seen[m] {
+				continue
+			}
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// profilesFor — профили участников чатов клиента + его собственный
+// (для auth_ok.profiles). Свой профиль нужен клиенту, чтобы сразу
+// показать свою аватарку/имя в экране «Профиль».
+func (h *Hub) profilesFor(clientID string) []protocol.ProfileInfo {
+	if h.deps.Profiles == nil {
+		return nil
+	}
+	peers := h.chatPeers(clientID)
+	// Свой профиль — первым в списке.
+	peers = append([]string{clientID}, peers...)
+	out := make([]protocol.ProfileInfo, 0, len(peers))
+	for _, p := range peers {
+		pr := h.deps.Profiles.Get(p)
+		out = append(out, protocol.ProfileInfo{
+			ClientID:      p,
+			DisplayName:   pr.DisplayName,
+			AvatarVersion: pr.AvatarVersion,
+		})
+	}
+	return out
 }
 
 func (h *Hub) OnDisconnect(c Conn, clientID string) {

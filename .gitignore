@@ -11,6 +11,7 @@
 *.local
 users.json
 chats.json
+profiles.json
 config.json
 
 # OS

@@ -30,6 +30,7 @@
     "max_file_size_mb": 64,
     "quota_mb": 128,
     "rate_per_min": 8,
-    "cleanup_interval_min": 60
+    "cleanup_interval_min": 60,
+    "avatars_root": "/tmp/123/media/avatars"
   }
 }

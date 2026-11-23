@@ -22,6 +22,7 @@ import (
 	"messenger/internal/hub"
 	"messenger/internal/logger"
 	"messenger/internal/media"
+	"messenger/internal/profile"
 	"messenger/internal/protocol"
 	"messenger/internal/ratelimit"
 	"messenger/internal/readstore"
@@ -49,6 +50,13 @@ func main() {
 	if err != nil {
 		log.Fatalf("chats: %v", err)
 	}
+
+	// Профили (display_name, avatar_version): источник истины — profiles.json.
+	profiles, err := profile.Open(cfg.ProfilesFile)
+	if err != nil {
+		log.Fatalf("profiles: %v", err)
+	}
+	log.Printf("profiles: %d", profiles.Len())
 
 	rdb, err := buffer.NewRedis(cfg.RedisAddr)
 	if err != nil {
@@ -114,6 +122,30 @@ func main() {
 		go cleaner.Run(cleanerCtx)
 	}
 
+	// Аватарки: отдельный каталог без TTL (janitor их не трогает).
+	var avatars *media.AvatarStore
+	if cfg.Media.AvatarsRoot != "" {
+		if av, err := media.NewAvatarStore(cfg.Media.AvatarsRoot); err != nil {
+			log.Printf("avatars unavailable: %v (degraded mode)", err)
+		} else {
+			avatars = av
+			// Сверка при старте: avatar_version без файла на диске → обнулить.
+			versions := map[string]string{}
+			for id, p := range profiles.All() {
+				if p.AvatarVersion != "" {
+					versions[id] = p.AvatarVersion
+				}
+			}
+			reset := media.ResetDanglingAvatars(cfg.Media.AvatarsRoot, versions,
+				func(clientID string) error {
+					return profiles.SetAvatarVersion(clientID, "")
+				})
+			if reset > 0 {
+				log.Printf("avatars: %d dangling versions reset", reset)
+			}
+		}
+	}
+
 	seqStore := seq.NewStore()
 	if rdb != nil {
 		if err := seqStore.InitFrom(context.Background(), chatsRepo, readStore, msgBuf); err != nil {
@@ -134,6 +166,7 @@ func main() {
 		Config:         cfg,
 		Logger:         logg,
 		Media:          mediaMem,
+		Profiles:       profiles,
 	})
 
 	upgrader := websocket.Upgrader{
@@ -171,14 +204,34 @@ func main() {
 
 	// Media HTTP endpoints.
 	mh := &media.Handlers{
-		Store: mediaStore,
-		Mem:   mediaMem,
-		Meta:  mediaMeta,
-		RL:    rl,
-		Users: users,
-		Chats: chatsRepo,
-		Cfg:   cfg,
+		Store:    mediaStore,
+		Mem:      mediaMem,
+		Meta:     mediaMeta,
+		RL:       rl,
+		Users:    users,
+		Chats:    chatsRepo,
+		Cfg:      cfg,
+		Avatars:  avatars,
+		Profiles: profiles,
+		// После смены аватарки — рассылка кадра profile участникам чатов.
+		// Версия уже сохранена в профиль, поэтому колбэк её не использует.
+		OnAvatarChanged: func(clientID, _ string) { h.BroadcastProfile(clientID) },
 	}
+	http.HandleFunc("/avatar", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			http.NotFound(w, r)
+			return
+		}
+		mh.UploadAvatar(w, r)
+	})
+	// GET /avatar/{sha256} — скачивание аватарки (доступ по общему чату).
+	http.HandleFunc("/avatar/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		mh.DownloadAvatar(w, r)
+	})
 	http.HandleFunc("/media", mh.Upload)
 	http.HandleFunc("/media/", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {

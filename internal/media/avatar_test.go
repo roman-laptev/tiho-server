@@ -1,0 +1,200 @@
+package media
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"messenger/internal/profile"
+)
+
+// makeJPEG — генерирует JPEG заданного размера (для тестов валидации).
+func makeJPEG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for x := 0; x < w; x++ {
+		for y := 0; y < h; y++ {
+			img.Set(x, y, color.RGBA{R: uint8(x % 256), G: uint8(y % 256), B: 128, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 80}); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// setupAvatarHandlers — Handlers с AvatarStore и профилями во временном каталоге.
+func setupAvatarHandlers(t *testing.T) (*Handlers, *profile.Store, string) {
+	t.Helper()
+	h, dir := setupHandlers(t)
+
+	avatarsRoot := filepath.Join(dir, "avatars")
+	av, err := NewAvatarStore(avatarsRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles, err := profile.Open(filepath.Join(dir, "profiles.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Avatars = av
+	h.Profiles = profiles
+	return h, profiles, avatarsRoot
+}
+
+// putAvatar — выполняет PUT /avatar с телом data и токеном.
+func putAvatar(t *testing.T, h *Handlers, token string, data []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPut, "/avatar", bytes.NewReader(data))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "image/jpeg")
+	rec := httptest.NewRecorder()
+	h.UploadAvatar(rec, req)
+	return rec
+}
+
+// TestValidateAvatar — базовая валидация: JPEG, квадрат, размер.
+func TestValidateAvatar(t *testing.T) {
+	square := makeJPEG(t, 64, 64)
+	if err := ValidateAvatar(square); err != nil {
+		t.Fatalf("square jpeg: want ok, got %v", err)
+	}
+	if err := ValidateAvatar(makeJPEG(t, 64, 32)); err != ErrAvatarNotSquare {
+		t.Fatalf("non-square: want ErrAvatarNotSquare, got %v", err)
+	}
+	if err := ValidateAvatar([]byte("not a jpeg at all")); err != ErrAvatarNotJPEG {
+		t.Fatalf("not jpeg: want ErrAvatarNotJPEG, got %v", err)
+	}
+	big := make([]byte, MaxAvatarBytes+1)
+	copy(big, square)
+	if err := ValidateAvatar(big); err != ErrAvatarTooLarge {
+		t.Fatalf("too large: want ErrAvatarTooLarge, got %v", err)
+	}
+}
+
+// TestUploadAvatarOK — успешная загрузка: 200, версия = sha256, профиль обновлён.
+func TestUploadAvatarOK(t *testing.T) {
+	h, profiles, avatarsRoot := setupAvatarHandlers(t)
+	data := makeJPEG(t, 64, 64)
+
+	rec := putAvatar(t, h, "tok-a", data)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	sum := sha256.Sum256(data)
+	want := hex.EncodeToString(sum[:])
+	if got := profiles.Get("alice").AvatarVersion; got != want {
+		t.Fatalf("profile version: want %s, got %s", want, got)
+	}
+	if _, err := os.Stat(AvatarPath(avatarsRoot, want)); err != nil {
+		t.Fatalf("avatar file not stored: %v", err)
+	}
+}
+
+// TestUploadAvatarUnauthorized — без токена 401.
+func TestUploadAvatarUnauthorized(t *testing.T) {
+	h, _, _ := setupAvatarHandlers(t)
+	rec := putAvatar(t, h, "", makeJPEG(t, 64, 64))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("want 401, got %d", rec.Code)
+	}
+}
+
+// TestUploadAvatarNotSquare — неквадратная картинка → 400.
+func TestUploadAvatarNotSquare(t *testing.T) {
+	h, _, _ := setupAvatarHandlers(t)
+	rec := putAvatar(t, h, "tok-a", makeJPEG(t, 64, 32))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("want 400, got %d", rec.Code)
+	}
+}
+
+// TestUploadAvatarNotJPEG — не JPEG → 400.
+func TestUploadAvatarNotJPEG(t *testing.T) {
+	h, _, _ := setupAvatarHandlers(t)
+	rec := putAvatar(t, h, "tok-a", []byte("plain text"))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("want 400, got %d", rec.Code)
+	}
+}
+
+// TestUploadAvatarTooLarge — больше 256 KB → 413.
+func TestUploadAvatarTooLarge(t *testing.T) {
+	h, _, _ := setupAvatarHandlers(t)
+	big := make([]byte, MaxAvatarBytes+10)
+	copy(big, makeJPEG(t, 64, 64))
+	rec := putAvatar(t, h, "tok-a", big)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("want 413, got %d", rec.Code)
+	}
+}
+
+// TestUploadAvatarDedup — повторная загрузка того же файла: та же версия, файл один.
+func TestUploadAvatarDedup(t *testing.T) {
+	h, profiles, _ := setupAvatarHandlers(t)
+	data := makeJPEG(t, 64, 64)
+
+	rec1 := putAvatar(t, h, "tok-a", data)
+	rec2 := putAvatar(t, h, "tok-b", data)
+	if rec1.Code != http.StatusOK || rec2.Code != http.StatusOK {
+		t.Fatalf("want 200/200, got %d/%d", rec1.Code, rec2.Code)
+	}
+	if profiles.Get("alice").AvatarVersion != profiles.Get("bob").AvatarVersion {
+		t.Fatal("same content should produce same version")
+	}
+}
+
+// TestUploadAvatarCallback — после загрузки вызывается OnAvatarChanged.
+func TestUploadAvatarCallback(t *testing.T) {
+	h, _, _ := setupAvatarHandlers(t)
+	var gotID, gotVersion string
+	h.OnAvatarChanged = func(clientID, version string) {
+		gotID, gotVersion = clientID, version
+	}
+	rec := putAvatar(t, h, "tok-a", makeJPEG(t, 64, 64))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d", rec.Code)
+	}
+	if gotID != "alice" || gotVersion == "" {
+		t.Fatalf("callback: want alice/<version>, got %s/%s", gotID, gotVersion)
+	}
+}
+
+// TestResetDanglingAvatars — версия без файла на диске обнуляется.
+func TestResetDanglingAvatars(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "avatars")
+	av, err := NewAvatarStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := makeJPEG(t, 32, 32)
+	sum := sha256.Sum256(data)
+	present := hex.EncodeToString(sum[:])
+	if err := av.Put(context.Background(), present, data); err != nil {
+		t.Fatal(err)
+	}
+
+	versions := map[string]string{
+		"alice": present,           // файл есть — не трогаем
+		"bob":   "deadbeef" + "00", // файла нет — обнулить
+	}
+	reset := map[string]bool{}
+	n := ResetDanglingAvatars(root, versions, func(id string) error {
+		reset[id] = true
+		return nil
+	})
+	if n != 1 || !reset["bob"] || reset["alice"] {
+		t.Fatalf("want only bob reset, got n=%d reset=%v", n, reset)
+	}
+}

@@ -13,6 +13,10 @@ type Config struct {
 	ReactionPerSec, ReactionBurst float64
 	// MediaPerMin — лимит загрузок медиа в минуту (из media.rate_per_min).
 	MediaPerMin, MediaBurst float64
+	// ProfilePerMin — лимит смены отображаемого имени в минуту.
+	ProfilePerMin, ProfileBurst float64
+	// AvatarPerMin — лимит загрузки аватарки в минуту (по умолчанию 3/мин).
+	AvatarPerMin, AvatarBurst float64
 
 	PreAuthConnsPerMin    float64
 	PreAuthBurst          float64
@@ -108,6 +112,12 @@ func (l *Limiter) Allow(clientID, action string) bool {
 	case "media_upload":
 		// rate_per_min переводим в «в секунду» для token bucket.
 		rate, burst = l.cfg.MediaPerMin/60.0, l.cfg.MediaBurst
+	case "profile_update":
+		// Смена имени — редкая операция: 5/мин, burst 5.
+		rate, burst = l.cfg.ProfilePerMin/60.0, l.cfg.ProfileBurst
+	case "avatar_upload":
+		// Загрузка аватарки — редкая операция: 3/мин, burst 3.
+		rate, burst = l.cfg.AvatarPerMin/60.0, l.cfg.AvatarBurst
 	default:
 		return false
 	}

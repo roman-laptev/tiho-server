@@ -297,6 +297,99 @@ rate_limited.
 6. Реакция offline-получателю — в reaction_buffer (TTL 72ч, MaxMsgs 32).
    Если получатель offline > 72ч — реакция потеряна (known limitation).
 
+### 4.9. Профиль (display_name)
+
+Профиль — отображаемое имя и версия аватарки. Источник истины — файл
+`profiles.json` на сервере (Redis не участвует: профили переживают потерю
+Redis). Аватарка — отдельный шаг (media), здесь только версия.
+
+#### 4.9.1. Клиент → сервер
+
+```json
+{"type":"profile_update","display_name":"Алиса"}
+```
+
+- client_id берётся из auth-сессии, не из кадра.
+- Валидация: trim пробелов, 1–32 руны, без управляющих символов.
+- Rate limit: 5/мин, burst 5.
+
+#### 4.9.2. Сервер → отправителю
+
+```json
+{"type":"profile_update_result","display_name":"Алиса","status":"ok"}
+{"type":"profile_update_result","display_name":"","status":"invalid_name"}
+```
+
+| status | Значение |
+|---|---|
+| ok | имя сохранено; display_name — нормализованное (после trim) |
+| invalid_name | имя пустое / длиннее 32 рун / содержит управляющие символы |
+
+#### 4.9.3. Сервер → участникам общих чатов (broadcast)
+
+```json
+{"type":"profile","client_id":"alice","display_name":"Алиса","avatar_version":"<sha256hex>"}
+```
+
+- Шлётся всем участникам всех чатов пользователя (дедуп), включая его самого.
+- При invalid_name кадр `profile` не рассылается.
+
+#### 4.9.4. auth_ok.profiles
+
+auth_ok содержит профили участников чатов клиента (дедуп, без самого клиента):
+
+```json
+{"type":"auth_ok", ..., "profiles":[
+  {"client_id":"bob","display_name":"Боб","avatar_version":""}
+]}
+```
+
+#### 4.9.5. Правила
+
+1. Если профиля нет — display_name пустой; клиент показывает client_id.
+2. Профиль не буферизуется: offline-участник получит актуальные профили
+   в auth_ok.profiles при следующем подключении.
+3. Смена имени идемпотентна: повторный profile_update с тем же именем → ok.
+4. Ошибки: bad_request (невалидный JSON), rate_limited.
+
+#### 4.9.6. Аватарка (HTTP `PUT /avatar`)
+
+Аватарка загружается отдельным HTTP-запросом (не через WebSocket):
+
+```
+PUT /avatar
+Authorization: Bearer <token>
+Content-Type: image/jpeg
+
+<сырые байты JPEG>
+```
+
+- Тело — сырые байты JPEG (не multipart).
+- Требования: размер ≤ 256 KB, формат JPEG, изображение квадратное
+  (width == height). Клиент сам сжимает и кропает до 512×512.
+- Rate limit: 3/мин, burst 3 (на пользователя).
+
+Ответ 200:
+
+```json
+{"avatar_version":"<sha256hex>"}
+```
+
+| Код | Значение |
+|---|---|
+| 200 | аватарка сохранена; avatar_version — sha256 содержимого |
+| 400 | не JPEG или не квадрат |
+| 401 | нет/неверный токен |
+| 413 | больше 256 KB |
+| 429 | превышен лимит загрузок |
+| 503 | хранилище аватарок недоступно |
+
+После успешной загрузки сервер сохраняет `avatar_version` в профиль и
+рассылает кадр `profile` (§4.9.3) всем участникам чатов пользователя.
+Аватарки хранятся в отдельном каталоге (`media.avatars_root`) и НЕ удаляются
+по TTL. При старте сервер обнуляет `avatar_version` профилей, для которых
+файла аватарки нет на диске.
+
 ## 5. Подтверждения (ACK)
 
 ### 5.1. B → сервер (после локального сохранения msg)
@@ -405,8 +498,8 @@ ref — опциональный объект с идентификаторам�
 
 ## 10. Сводка кадров
 
-Клиент → сервер: auth, msg, msg_cancel, ack, read, presence_query, pong
-Сервер → клиент: auth_ok / auth_err, presence, msg, msg_result, msg_cancel_result, ack, read, read_result, ping, error
+Клиент → сервер: auth, msg, msg_cancel, ack, read, reaction, presence_query, profile_update, pong
+Сервер → клиент: auth_ok / auth_err, presence, msg, msg_result, msg_cancel_result, ack, read, read_result, reaction, profile, profile_update_result, ping, error
 
 ## 11. Edge cases
 
@@ -477,6 +570,8 @@ Post-auth (по client_id):
 | ack | 20 / сек | 50 | Лишние ack игнорируются (не закрываем — идемпотентны, нужны для буфера) |
 | read | 5 / сек | 10 | error rate_limited |
 | presence_query | 2 / сек | 5 | error rate_limited |
+| profile_update | 5 / мин | 5 | error rate_limited |
+| avatar_upload (PUT /avatar) | 3 / мин | 3 | HTTP 429 |
 
 Глобальные:
 | Лимит | Значение | При превышении |
