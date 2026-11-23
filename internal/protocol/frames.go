@@ -111,10 +111,12 @@ type AuthOKFrame struct {
 }
 
 // ProfileInfo — профиль участника чатов клиента (в auth_ok.profiles).
+// LastSeen — время последней активности (мс, Unix epoch), 0 — неизвестно.
 type ProfileInfo struct {
 	ClientID      string `json:"client_id"`
 	DisplayName   string `json:"display_name"`
 	AvatarVersion string `json:"avatar_version"`
+	LastSeen      int64  `json:"last_seen"`
 }
 
 // ProfileUpdateResultFrame — ответ отправителю на profile_update.
@@ -152,11 +154,14 @@ type AuthErrFrame struct {
 	Reason string `json:"reason"`
 }
 
+// PresenceFrame — статус пользователя (broadcast и ответ на presence_query).
+// TS — момент события; LastSeen — время последней активности (мс, 0 — неизвестно).
 type PresenceFrame struct {
 	Type     string `json:"type"`
 	ClientID string `json:"client_id"`
 	Online   bool   `json:"online"`
 	TS       int64  `json:"ts"`
+	LastSeen int64  `json:"last_seen"`
 }
 
 type MsgResultFrame struct {

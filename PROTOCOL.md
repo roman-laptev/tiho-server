@@ -84,9 +84,11 @@ reason: invalid_token, proto_version_unsupported. После auth_err — зак
 
 ### 3.1. Broadcast при смене статуса (сервер → все аутентифицированные, у кого есть общий чат)
 
-{"type":"presence","client_id":"bob","online":false,"ts":1698765432100}
+{"type":"presence","client_id":"bob","online":false,"ts":1698765432100,"last_seen":1698765432100}
 
 - online:true — при успешном auth_ok; online:false — при закрытии сокета.
+- `ts` — момент события; `last_seen` — время последней активности пользователя (мс, Unix epoch), 0 — неизвестно.
+- `last_seen` обновляется при входе, выходе и на каждый `pong` (раз в 30 сек). Хранится только в памяти сервера: после рестарта все «не в сети».
 - Best effort: статус может устареть между событиями.
 
 ### 3.2. Запрос статуса по требованию
@@ -95,7 +97,9 @@ reason: invalid_token, proto_version_unsupported. После auth_err — зак
 {"type":"presence_query","client_id":"bob"}
 
 // сервер → клиент (тот же формат, что broadcast)
-{"type":"presence","client_id":"bob","online":true,"ts":1698765432100}
+{"type":"presence","client_id":"bob","online":true,"ts":1698765432100,"last_seen":1698765432100}
+
+- `last_seen` в ответе — время последней активности из памяти сервера (может быть старым, если пользователь давно оффлайн). Клиент использует его для строки «был(а) X назад».
 
 ## 4. Сообщения
 
@@ -340,9 +344,12 @@ auth_ok содержит профили участников чатов клие
 
 ```json
 {"type":"auth_ok", ..., "profiles":[
-  {"client_id":"bob","display_name":"Боб","avatar_version":""}
+  {"client_id":"bob","display_name":"Боб","avatar_version":"","last_seen":1698765432100}
 ]}
 ```
+
+- `last_seen` — время последней активности (мс, Unix epoch), 0 — неизвестно.
+  Хранится в памяти сервера (см. §3.1); после рестарта сервера — 0.
 
 #### 4.9.5. Правила
 

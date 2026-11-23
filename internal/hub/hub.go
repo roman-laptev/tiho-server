@@ -51,13 +51,38 @@ type Hub struct {
 	deps  Deps
 	mu    sync.RWMutex
 	conns map[string]Conn
+	// lastSeen — время последней активности пользователя (мс, Unix epoch).
+	// Обновляется при входе, выходе и на каждый pong. Хранится только в
+	// памяти: после рестарта сервера все «не в сети» — это честный статус.
+	lastSeen map[string]int64
 }
 
 func New(d Deps) *Hub {
 	if d.Logger == nil {
 		d.Logger = logger.New(false)
 	}
-	return &Hub{deps: d, conns: map[string]Conn{}}
+	return &Hub{
+		deps:     d,
+		conns:    map[string]Conn{},
+		lastSeen: map[string]int64{},
+	}
+}
+
+// Touch обновляет время последней активности пользователя (вызывается на pong).
+func (h *Hub) Touch(clientID string) {
+	if clientID == "" {
+		return
+	}
+	h.mu.Lock()
+	h.lastSeen[clientID] = time.Now().UnixMilli()
+	h.mu.Unlock()
+}
+
+// lastSeenOf возвращает время последней активности (0 — неизвестно).
+func (h *Hub) lastSeenOf(clientID string) int64 {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.lastSeen[clientID]
 }
 
 func (h *Hub) RateLimit() *ratelimit.Limiter { return h.deps.RateLimit }
@@ -76,17 +101,19 @@ func (h *Hub) Auth(c Conn, f *protocol.AuthFrame) (string, bool, string) {
 		return "", false, protocol.ErrInvalidToken
 	}
 
+	now := time.Now().UnixMilli()
+
 	h.mu.Lock()
 	old, exists := h.conns[clientID]
 	h.conns[clientID] = c
+	// Вход — тоже активность: last_seen = сейчас.
+	h.lastSeen[clientID] = now
 	h.mu.Unlock()
 	if exists && old != c {
 		h.deps.Logger.Event(clientID, "superseded by new connection")
 		old.CloseWith(protocol.CloseSuperseded)
 	}
 	h.deps.Logger.Event(clientID, "connected")
-
-	now := time.Now().UnixMilli()
 
 	chatIDs := h.deps.Chats.ChatsFor(clientID)
 	views := make([]protocol.ChatView, 0, len(chatIDs))
@@ -543,12 +570,14 @@ func (h *Hub) OnReaction(c Conn, f *protocol.ReactionFrame) {
 func (h *Hub) OnPresenceQuery(c Conn, f *protocol.PresenceQueryFrame) {
 	h.mu.RLock()
 	_, online := h.conns[f.ClientID]
+	lastSeen := h.lastSeen[f.ClientID]
 	h.mu.RUnlock()
 	h.sendToConn(c, protocol.PresenceFrame{
 		Type:     "presence",
 		ClientID: f.ClientID,
 		Online:   online,
 		TS:       time.Now().UnixMilli(),
+		LastSeen: lastSeen,
 	})
 }
 
@@ -645,6 +674,7 @@ func (h *Hub) profilesFor(clientID string) []protocol.ProfileInfo {
 			ClientID:      p,
 			DisplayName:   pr.DisplayName,
 			AvatarVersion: pr.AvatarVersion,
+			LastSeen:      h.lastSeenOf(p),
 		})
 	}
 	return out
@@ -659,7 +689,12 @@ func (h *Hub) OnDisconnect(c Conn, clientID string) {
 	h.mu.Unlock()
 	if ok && cur == c {
 		h.deps.Logger.Event(clientID, "disconnected")
-		h.broadcastPresence(clientID, false, time.Now().UnixMilli())
+		now := time.Now().UnixMilli()
+		// Выход — тоже активность: фиксируем время последнего онлайна.
+		h.mu.Lock()
+		h.lastSeen[clientID] = now
+		h.mu.Unlock()
+		h.broadcastPresence(clientID, false, now)
 	}
 }
 
@@ -692,6 +727,7 @@ func (h *Hub) broadcastPresence(clientID string, online bool, ts int64) {
 		ClientID: clientID,
 		Online:   online,
 		TS:       ts,
+		LastSeen: h.lastSeenOf(clientID),
 	})
 
 	h.mu.RLock()

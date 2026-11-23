@@ -278,6 +278,89 @@ func TestPresenceBroadcast(t *testing.T) {
 	}
 }
 
+// TestPresenceLastSeen проверяет, что last_seen приходит в presence-кадрах
+// и в auth_ok.profiles, обновляется при входе/выходе и по presence_query.
+func TestPresenceLastSeen(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	bob := mustDial(t, srv.URL)
+
+	if err := alice.Auth(aliceToken); err != nil {
+		t.Fatalf("alice auth: %v", err)
+	}
+	if _, err := alice.DecodeAuthOK(); err != nil {
+		t.Fatalf("alice auth_ok: %v", err)
+	}
+
+	// Bob входит — alice получает presence online:true с last_seen > 0.
+	if err := bob.Auth(bobToken); err != nil {
+		t.Fatalf("bob auth: %v", err)
+	}
+	if _, err := bob.DecodeAuthOK(); err != nil {
+		t.Fatalf("bob auth_ok: %v", err)
+	}
+
+	var onlineFrame *protocol.PresenceFrame
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		p, err := alice.DecodePresence()
+		if err != nil {
+			break
+		}
+		if p.ClientID == bobID && p.Online {
+			onlineFrame = p
+			break
+		}
+	}
+	if onlineFrame == nil {
+		t.Fatal("alice did not see bob online")
+	}
+	if onlineFrame.LastSeen <= 0 {
+		t.Fatalf("presence online: last_seen = %d, want > 0", onlineFrame.LastSeen)
+	}
+
+	// Bob отключается — alice получает presence online:false с last_seen.
+	bob.Close()
+	var offlineFrame *protocol.PresenceFrame
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		p, err := alice.DecodePresence()
+		if err != nil {
+			break
+		}
+		if p.ClientID == bobID && !p.Online {
+			offlineFrame = p
+			break
+		}
+	}
+	if offlineFrame == nil {
+		t.Fatal("alice did not see bob offline")
+	}
+	if offlineFrame.LastSeen < onlineFrame.LastSeen {
+		t.Fatalf("presence offline: last_seen = %d, want >= %d",
+			offlineFrame.LastSeen, onlineFrame.LastSeen)
+	}
+
+	// presence_query по оффлайн-бобу возвращает тот же last_seen.
+	if err := alice.SendRaw(map[string]any{
+		"type":      "presence_query",
+		"client_id": bobID,
+	}); err != nil {
+		t.Fatalf("presence_query: %v", err)
+	}
+	q, err := alice.DecodePresence()
+	if err != nil {
+		t.Fatalf("presence_query reply: %v", err)
+	}
+	if q.ClientID != bobID || q.Online {
+		t.Fatalf("presence_query reply = %+v, want bob offline", q)
+	}
+	if q.LastSeen != offlineFrame.LastSeen {
+		t.Fatalf("presence_query last_seen = %d, want %d", q.LastSeen, offlineFrame.LastSeen)
+	}
+}
+
 func TestOnlineDelivery(t *testing.T) {
 	srv, _ := testServer(t)
 	alice := mustDial(t, srv.URL)

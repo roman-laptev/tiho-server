@@ -274,6 +274,8 @@ func (c *Conn) ReadLoop() {
 			}
 			c.hub.OnProfileUpdate(c, &f)
 		case "pong":
+			// Pong — признак активности: обновляем last_seen.
+			c.hub.Touch(from)
 		default:
 			c.sendError(protocol.ErrBadRequest, nil, 0)
 		}
