@@ -1,5 +1,9 @@
 [
   {"chat_id": "dm:alice:bob",      "members": ["alice", "bob"]},
-  {"chat_id": "dm:deepseek:alice", "members": ["deepseek", "alice"]},
-  {"chat_id": "dm:deepseek:bob",   "members": ["deepseek", "bob"]}
+  {"chat_id": "dm:DeepSeek:alice", "members": ["DeepSeek", "alice"]},
+  {"chat_id": "dm:DeepSeek:bob",   "members": ["DeepSeek", "bob"]},
+  {"chat_id": "dm:carol:alice",    "members": ["carol", "alice"]},
+  {"chat_id": "dm:carol:bob",      "members": ["carol", "bob"]},
+  {"chat_id": "grp:team",          "members": ["alice", "bob", "DeepSeek", "carol"]},
+  {"chat_id": "grp:trio",          "members": ["alice", "bob", "carol"]}
 ]

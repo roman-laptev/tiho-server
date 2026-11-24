@@ -1,5 +1,6 @@
 [
   {"client_id": "alice", "secret": "alice-secret-change-me"},
   {"client_id": "bob",   "secret": "bob-secret-change-me"},
-  {"client_id": "DeepSeek",   "secret": "deepseek-secret-change-me"}
+  {"client_id": "DeepSeek",   "secret": "deepseek-secret-change-me"},
+  {"client_id": "carol", "secret": "carol-secret-change-me"}
 ]

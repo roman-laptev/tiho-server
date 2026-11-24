@@ -49,13 +49,17 @@ func testServerWithReadStore(t *testing.T, rs readstore.ReadStore) (*httptest.Se
 
 	users, err := auth.LoadUsers(writeTempFile(t, "users.json", `[
 		{"client_id":"alice","secret":"alice-secret"},
-		{"client_id":"bob","secret":"bob-secret"}
+		{"client_id":"bob","secret":"bob-secret"},
+		{"client_id":"deepseek","secret":"deepseek-secret"}
 	]`))
 	if err != nil {
 		t.Fatalf("users: %v", err)
 	}
+	// Группа grp:team нужна для TestGroupDelivery: трое участников,
+	// отправитель + двое получателей.
 	chatsRepo, err := chats.Load(writeTempFile(t, "chats.json", `[
-		{"chat_id":"dm:alice:bob","members":["alice","bob"]}
+		{"chat_id":"dm:alice:bob","members":["alice","bob"]},
+		{"chat_id":"grp:team","members":["alice","bob","deepseek"]}
 	]`))
 	if err != nil {
 		t.Fatalf("chats: %v", err)
@@ -216,14 +220,21 @@ func TestAuthOK(t *testing.T) {
 	if ok.ClientID != aliceID {
 		t.Fatalf("client_id = %q, want %q", ok.ClientID, aliceID)
 	}
-	if len(ok.Chats) != 1 || ok.Chats[0].ChatID != chatID {
-		t.Fatalf("chats = %+v", ok.Chats)
+	// В фикстуре два чата: DM с bob и группа grp:team.
+	var dm *protocol.ChatView
+	for i := range ok.Chats {
+		if ok.Chats[i].ChatID == chatID {
+			dm = &ok.Chats[i]
+		}
 	}
-	if !ok.Chats[0].Presence[aliceID] {
-		t.Fatalf("presence[alice] should be true: %+v", ok.Chats[0].Presence)
+	if dm == nil {
+		t.Fatalf("chats = %+v, want %q", ok.Chats, chatID)
 	}
-	if ok.Chats[0].Presence[bobID] {
-		t.Fatalf("presence[bob] should be false: %+v", ok.Chats[0].Presence)
+	if !dm.Presence[aliceID] {
+		t.Fatalf("presence[alice] should be true: %+v", dm.Presence)
+	}
+	if dm.Presence[bobID] {
+		t.Fatalf("presence[bob] should be false: %+v", dm.Presence)
 	}
 }
 
@@ -400,8 +411,59 @@ func TestOnlineDelivery(t *testing.T) {
 	}
 }
 
+// TestGroupDelivery проверяет групповой чат: сообщение от одного участника
+// доходит всем остальным участникам группы (и не возвращается отправителю).
+func TestGroupDelivery(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	bob := mustDial(t, srv.URL)
+	defer bob.Close()
+	authBoth(t, alice, bob)
+
+	const groupID = "grp:team"
+	const cmid = "22222222-2222-2222-2222-222222222222"
+	if err := alice.SendMsg(groupID, cmid, "привет группе"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+
+	result, err := alice.DecodeMsgResult()
+	if err != nil {
+		t.Fatalf("msg_result: %v", err)
+	}
+	if result.ChatID != groupID {
+		t.Fatalf("chat_id = %q", result.ChatID)
+	}
+	// В группе трое участников: отправитель + двое получателей.
+	if len(result.Recipients) != 2 {
+		t.Fatalf("recipients = %+v", result.Recipients)
+	}
+	for _, r := range result.Recipients {
+		if r.ClientID == aliceID {
+			t.Fatalf("отправитель не должен быть получателем: %+v", r)
+		}
+	}
+
+	msg, err := bob.DecodeMsg()
+	if err != nil {
+		t.Fatalf("bob msg: %v", err)
+	}
+	if msg.ChatID != groupID || msg.Payload != "привет группе" || msg.From != aliceID {
+		t.Fatalf("bob msg = %+v", msg)
+	}
+	if msg.Seq != result.Seq {
+		t.Fatalf("seq mismatch: bob %d, result %d", msg.Seq, result.Seq)
+	}
+
+	// Отправителю собственное сообщение не приходит.
+	if err := alice.WaitNoFrame("msg", 200*time.Millisecond); err != nil {
+		t.Fatalf("alice should not receive own msg: %v", err)
+	}
+}
+
 func TestAckRelay(t *testing.T) {
 	srv, _ := testServer(t)
+
 	alice := mustDial(t, srv.URL)
 	defer alice.Close()
 	bob := mustDial(t, srv.URL)
