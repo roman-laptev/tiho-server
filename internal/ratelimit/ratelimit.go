@@ -115,6 +115,10 @@ func (l *Limiter) Allow(clientID, action string) bool {
 	case "profile_update":
 		// Смена имени — редкая операция: 5/мин, burst 5.
 		rate, burst = l.cfg.ProfilePerMin/60.0, l.cfg.ProfileBurst
+	case "group_update":
+		// Смена названия/аватарки группы — редкая операция, тот же лимит,
+		// что и у смены имени профиля (5/мин, burst 5).
+		rate, burst = l.cfg.ProfilePerMin/60.0, l.cfg.ProfileBurst
 	case "avatar_upload":
 		// Загрузка аватарки — редкая операция: 3/мин, burst 3.
 		rate, burst = l.cfg.AvatarPerMin/60.0, l.cfg.AvatarBurst

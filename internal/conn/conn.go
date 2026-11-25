@@ -273,6 +273,15 @@ func (c *Conn) ReadLoop() {
 				continue
 			}
 			c.hub.OnProfileUpdate(c, &f)
+		case "group_update":
+			var f protocol.GroupUpdateFrame
+			if err := json.Unmarshal(data, &f); err != nil {
+				c.sendError(protocol.ErrBadRequest, nil, 0)
+				continue
+			}
+			// Rate-limit проверяется внутри OnGroupUpdate (после проверки
+			// членства), чтобы не тратить лимит на чужие чаты.
+			c.hub.OnGroupUpdate(c, &f)
 		case "pong":
 			// Pong — признак активности: обновляем last_seen.
 			c.hub.Touch(from)

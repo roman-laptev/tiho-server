@@ -28,6 +28,8 @@ type Config struct {
 	ChatsFile  string `json:"chats_file"`
 	// ProfilesFile — файл профилей (display_name, avatar_version).
 	ProfilesFile string `json:"profiles_file"`
+	// GroupsFile — файл групп (название и аватарка групповых чатов).
+	GroupsFile string `json:"groups_file"`
 
 	Buffer         buffer.Limits         `json:"buffer"`
 	ReactionBuffer buffer.ReactionLimits `json:"reaction_buffer"`
@@ -102,6 +104,10 @@ func Load() (*Config, error) {
 	// Файл профилей по умолчанию — рядом с конфигом.
 	if c.ProfilesFile == "" {
 		c.ProfilesFile = "profiles.json"
+	}
+	// Файл групп по умолчанию — рядом с конфигом.
+	if c.GroupsFile == "" {
+		c.GroupsFile = "groups.json"
 	}
 	return &c, nil
 }

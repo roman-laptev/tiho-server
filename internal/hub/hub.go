@@ -11,6 +11,7 @@ import (
 	"messenger/internal/buffer"
 	"messenger/internal/chats"
 	"messenger/internal/config"
+	"messenger/internal/groups"
 	"messenger/internal/logger"
 	"messenger/internal/media"
 	"messenger/internal/profile"
@@ -45,6 +46,8 @@ type Deps struct {
 	Media *media.MemStore
 	// Profiles — профили (display_name, avatar_version). Может быть nil.
 	Profiles *profile.Store
+	// Groups — названия и аватарки групповых чатов. Может быть nil.
+	Groups *groups.Store
 }
 
 type Hub struct {
@@ -119,12 +122,19 @@ func (h *Hub) Auth(c Conn, f *protocol.AuthFrame) (string, bool, string) {
 	views := make([]protocol.ChatView, 0, len(chatIDs))
 	for _, cid := range chatIDs {
 		chat, _ := h.deps.Chats.Get(cid)
-		views = append(views, protocol.ChatView{
+		view := protocol.ChatView{
 			ChatID:   cid,
 			Members:  chat.Members,
 			LastSeq:  h.deps.Seq.Last(cid),
 			Presence: h.presenceSnapshot(chat.Members),
-		})
+		}
+		// Название и аватарка группы (для 1:1 остаются пустыми).
+		if h.deps.Groups != nil && isGroupChat(chat) {
+			g := h.deps.Groups.Get(cid)
+			view.Title = g.DisplayName
+			view.AvatarVersion = g.AvatarVersion
+		}
+		views = append(views, view)
 	}
 
 	var hwm []protocol.ReadHWM
@@ -634,6 +644,100 @@ func (h *Hub) BroadcastProfile(clientID string) {
 	h.sendToClient(clientID, frame)
 	for _, peer := range h.chatPeers(clientID) {
 		h.sendToClient(peer, frame)
+	}
+}
+
+// isGroupChat — групповой ли чат: больше двух участников или префикс `grp:`
+// (тот же критерий, что и на клиенте).
+func isGroupChat(chat chats.Chat) bool {
+	if len(chat.Members) > 2 {
+		return true
+	}
+	return len(chat.ChatID) >= 4 && chat.ChatID[:4] == "grp:"
+}
+
+// OnGroupUpdate меняет название и/или аватарку группы и рассылает кадр group
+// всем участникам (PROTOCOL.md §4.10). Менять может любой участник группы.
+func (h *Hub) OnGroupUpdate(c Conn, f *protocol.GroupUpdateFrame) {
+	from := c.ClientID()
+
+	reply := func(status string) {
+		g := profile.Profile{}
+		if h.deps.Groups != nil {
+			g = h.deps.Groups.Get(f.ChatID)
+		}
+		h.sendToConn(c, protocol.GroupUpdateResultFrame{
+			Type:          "group_update_result",
+			ChatID:        f.ChatID,
+			Title:         g.DisplayName,
+			AvatarVersion: g.AvatarVersion,
+			Status:        status,
+		})
+	}
+
+	chat, ok := h.deps.Chats.Get(f.ChatID)
+	if !ok || !h.deps.Chats.IsMember(f.ChatID, from) {
+		reply("not_member")
+		return
+	}
+	if !isGroupChat(chat) {
+		reply("not_group")
+		return
+	}
+	if h.deps.Groups == nil {
+		h.sendError(c, protocol.ErrBadRequest, nil)
+		return
+	}
+	// Лимит смены названия/аватарки группы: 5/мин на пользователя.
+	if h.deps.RateLimit != nil && !h.deps.RateLimit.Allow(from, "group_update") {
+		h.sendError(c, protocol.ErrRateLimited, nil)
+		return
+	}
+
+	// Название: пустое поле — «не менять»; непустое — валидируем.
+	if f.Title != "" {
+		name, ok := profile.ValidateName(f.Title)
+		if !ok {
+			reply("invalid_name")
+			return
+		}
+		if err := h.deps.Groups.SetDisplayName(f.ChatID, name); err != nil {
+			log.Printf("group title save %s: %v", f.ChatID, err)
+			h.sendError(c, protocol.ErrBadRequest, nil)
+			return
+		}
+	}
+	// Аватарка: пустое поле — «не менять».
+	if f.AvatarVersion != "" {
+		if err := h.deps.Groups.SetAvatarVersion(f.ChatID, f.AvatarVersion); err != nil {
+			log.Printf("group avatar save %s: %v", f.ChatID, err)
+			h.sendError(c, protocol.ErrBadRequest, nil)
+			return
+		}
+	}
+
+	reply("ok")
+	h.BroadcastGroup(f.ChatID)
+}
+
+// BroadcastGroup рассылает кадр group всем участникам группы (включая автора).
+func (h *Hub) BroadcastGroup(chatID string) {
+	g := profile.Profile{}
+	if h.deps.Groups != nil {
+		g = h.deps.Groups.Get(chatID)
+	}
+	frame := protocol.GroupFrame{
+		Type:          "group",
+		ChatID:        chatID,
+		Title:         g.DisplayName,
+		AvatarVersion: g.AvatarVersion,
+	}
+	chat, ok := h.deps.Chats.Get(chatID)
+	if !ok {
+		return
+	}
+	for _, m := range chat.Members {
+		h.sendToClient(m, frame)
 	}
 }
 

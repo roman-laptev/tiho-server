@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"messenger/internal/chats"
 	"messenger/internal/profile"
 )
 
@@ -167,6 +168,142 @@ func TestUploadAvatarCallback(t *testing.T) {
 	}
 	if gotID != "alice" || gotVersion == "" {
 		t.Fatalf("callback: want alice/<version>, got %s/%s", gotID, gotVersion)
+	}
+}
+
+// setupGroupAvatarHandlers — Handlers с группами: чат grp:team (alice, bob),
+// чат c1 (alice, bob) и чат c2 (alice, eve). Группа — только grp:team.
+func setupGroupAvatarHandlers(t *testing.T) (*Handlers, *profile.Store, string) {
+	t.Helper()
+	h, dir := setupHandlers(t)
+
+	// Перезаписываем chats.json: добавляем группу grp:team.
+	chatsPath := filepath.Join(dir, "chats.json")
+	chatsJSON := `[{"chat_id":"c1","members":["alice","bob"]},` +
+		`{"chat_id":"c2","members":["alice","eve"]},` +
+		`{"chat_id":"grp:team","members":["alice","bob"]}]`
+	if err := os.WriteFile(chatsPath, []byte(chatsJSON), 0644); err != nil {
+		t.Fatal(err)
+	}
+	chatsRepo, err := chats.Load(chatsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Chats = chatsRepo
+
+	avatarsRoot := filepath.Join(dir, "avatars")
+	av, err := NewAvatarStore(avatarsRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles, err := profile.Open(filepath.Join(dir, "profiles.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	groupsStore, err := profile.Open(filepath.Join(dir, "groups.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Avatars = av
+	h.Profiles = profiles
+	h.Groups = groupsStore
+	return h, groupsStore, avatarsRoot
+}
+
+// putGroupAvatar — PUT /avatar?chat_id=... с телом data и токеном.
+func putGroupAvatar(t *testing.T, h *Handlers, token, chatID string, data []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPut, "/avatar?chat_id="+chatID, bytes.NewReader(data))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "image/jpeg")
+	rec := httptest.NewRecorder()
+	h.UploadAvatar(rec, req)
+	return rec
+}
+
+// getAvatar — GET /avatar/{sha} с токеном.
+func getAvatar(t *testing.T, h *Handlers, token, sha string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/avatar/"+sha, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	h.DownloadAvatar(rec, req)
+	return rec
+}
+
+// TestUploadGroupAvatarOK — участник группы загружает аватарку: 200,
+// версия сохраняется в groups.json, профиль пользователя не меняется.
+func TestUploadGroupAvatarOK(t *testing.T) {
+	h, groupsStore, avatarsRoot := setupGroupAvatarHandlers(t)
+	data := makeJPEG(t, 64, 64)
+
+	rec := putGroupAvatar(t, h, "tok-a", "grp:team", data)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	sum := sha256.Sum256(data)
+	want := hex.EncodeToString(sum[:])
+	if got := groupsStore.Get("grp:team").AvatarVersion; got != want {
+		t.Fatalf("group version: want %s, got %s", want, got)
+	}
+	if got := h.Profiles.Get("alice").AvatarVersion; got != "" {
+		t.Fatalf("user profile must stay untouched, got %s", got)
+	}
+	if _, err := os.Stat(AvatarPath(avatarsRoot, want)); err != nil {
+		t.Fatalf("avatar file not stored: %v", err)
+	}
+}
+
+// TestUploadGroupAvatarNotMember — не-участник группы → 403.
+func TestUploadGroupAvatarNotMember(t *testing.T) {
+	h, _, _ := setupGroupAvatarHandlers(t)
+	rec := putGroupAvatar(t, h, "tok-e", "grp:team", makeJPEG(t, 64, 64))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("want 403, got %d", rec.Code)
+	}
+}
+
+// TestUploadGroupAvatarNotGroup — chat_id не группа → 400.
+func TestUploadGroupAvatarNotGroup(t *testing.T) {
+	h, _, _ := setupGroupAvatarHandlers(t)
+	rec := putGroupAvatar(t, h, "tok-a", "c1", makeJPEG(t, 64, 64))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("want 400, got %d", rec.Code)
+	}
+}
+
+// TestUploadGroupAvatarCallback — после загрузки вызывается OnGroupAvatarChanged.
+func TestUploadGroupAvatarCallback(t *testing.T) {
+	h, _, _ := setupGroupAvatarHandlers(t)
+	var gotChat, gotVersion string
+	h.OnGroupAvatarChanged = func(chatID, version string) {
+		gotChat, gotVersion = chatID, version
+	}
+	rec := putGroupAvatar(t, h, "tok-a", "grp:team", makeJPEG(t, 64, 64))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d", rec.Code)
+	}
+	if gotChat != "grp:team" || gotVersion == "" {
+		t.Fatalf("callback: want grp:team/<version>, got %s/%s", gotChat, gotVersion)
+	}
+}
+
+// TestDownloadGroupAvatar — участник группы скачивает (200), посторонний — 403.
+func TestDownloadGroupAvatar(t *testing.T) {
+	h, _, _ := setupGroupAvatarHandlers(t)
+	data := makeJPEG(t, 64, 64)
+	rec := putGroupAvatar(t, h, "tok-a", "grp:team", data)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload: want 200, got %d", rec.Code)
+	}
+	sum := sha256.Sum256(data)
+	sha := hex.EncodeToString(sum[:])
+
+	if got := getAvatar(t, h, "tok-b", sha); got.Code != http.StatusOK {
+		t.Fatalf("member download: want 200, got %d", got.Code)
+	}
+	if got := getAvatar(t, h, "tok-e", sha); got.Code != http.StatusForbidden {
+		t.Fatalf("outsider download: want 403, got %d", got.Code)
 	}
 }
 

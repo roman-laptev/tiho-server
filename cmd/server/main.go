@@ -19,6 +19,7 @@ import (
 	"messenger/internal/chats"
 	"messenger/internal/config"
 	"messenger/internal/conn"
+	"messenger/internal/groups"
 	"messenger/internal/hub"
 	"messenger/internal/logger"
 	"messenger/internal/media"
@@ -57,6 +58,13 @@ func main() {
 		log.Fatalf("profiles: %v", err)
 	}
 	log.Printf("profiles: %d", profiles.Len())
+
+	// Группы (название, avatar_version): источник истины — groups.json.
+	groupsStore, err := groups.Open(cfg.GroupsFile)
+	if err != nil {
+		log.Fatalf("groups: %v", err)
+	}
+	log.Printf("groups: %d", groupsStore.Len())
 
 	rdb, err := buffer.NewRedis(cfg.RedisAddr)
 	if err != nil {
@@ -167,6 +175,7 @@ func main() {
 		Logger:         logg,
 		Media:          mediaMem,
 		Profiles:       profiles,
+		Groups:         groupsStore,
 	})
 
 	upgrader := websocket.Upgrader{
@@ -213,9 +222,12 @@ func main() {
 		Cfg:      cfg,
 		Avatars:  avatars,
 		Profiles: profiles,
+		Groups:   groupsStore.Store,
 		// После смены аватарки — рассылка кадра profile участникам чатов.
 		// Версия уже сохранена в профиль, поэтому колбэк её не использует.
 		OnAvatarChanged: func(clientID, _ string) { h.BroadcastProfile(clientID) },
+		// После смены аватарки группы — кадр group всем участникам группы.
+		OnGroupAvatarChanged: func(chatID, _ string) { h.BroadcastGroup(chatID) },
 	}
 	http.HandleFunc("/avatar", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPut {

@@ -29,8 +29,12 @@ type Handlers struct {
 	Avatars *AvatarStore
 	// Profiles — профили (для сохранения avatar_version). Может быть nil.
 	Profiles *profile.Store
+	// Groups — имя/аватарка групп (groups.json). Может быть nil.
+	Groups *profile.Store
 	// OnAvatarChanged — колбэк после смены аватарки (рассылка кадра profile).
 	OnAvatarChanged func(clientID, version string)
+	// OnGroupAvatarChanged — колбэк после смены аватарки группы (кадр group).
+	OnGroupAvatarChanged func(chatID, version string)
 }
 
 func (h *Handlers) available(w http.ResponseWriter) bool {
@@ -225,8 +229,10 @@ func verifySHA256(body []byte, want string) bool {
 }
 
 // PUT /avatar (тело — сырые байты JPEG, квадрат, ≤ 256 KB).
-// Сохраняет аватарку, обновляет avatar_version в профиле и рассылает
-// кадр profile участникам чатов. PROTOCOL.md §4.9.6.
+// Без query — аватарка пользователя: сохраняет avatar_version в профиле и
+// рассылает кадр profile участникам чатов (PROTOCOL.md §4.9.6).
+// С query `?chat_id=grp:...` — аватарка группы: проверяет членство, пишет
+// avatar_version в groups.json и рассылает кадр group участникам группы.
 func (h *Handlers) UploadAvatar(w http.ResponseWriter, r *http.Request) {
 	if h.Avatars == nil {
 		http.Error(w, "avatars unavailable", http.StatusServiceUnavailable)
@@ -235,6 +241,12 @@ func (h *Handlers) UploadAvatar(w http.ResponseWriter, r *http.Request) {
 	clientID, ok := h.auth(r)
 	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	// chat_id != "" — загрузка аватарки группы.
+	chatID := r.URL.Query().Get("chat_id")
+	if chatID != "" {
+		h.uploadGroupAvatar(w, r, clientID, chatID)
 		return
 	}
 	// Rate limit: 3/мин на пользователя.
@@ -282,6 +294,74 @@ func (h *Handlers) UploadAvatar(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// uploadGroupAvatar — загрузка аватарки группы (PUT /avatar?chat_id=...).
+// Менять может любой участник группы; лимит — как у group_update (5/мин).
+func (h *Handlers) uploadGroupAvatar(w http.ResponseWriter, r *http.Request, clientID, chatID string) {
+	if h.Groups == nil || h.Chats == nil {
+		http.Error(w, "groups unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	// Чат должен существовать, быть группой и содержать запрашивающего.
+	chat, ok := h.Chats.Get(chatID)
+	if !ok || !h.Chats.IsMember(chatID, clientID) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if !isGroupChat(chat) {
+		http.Error(w, "not a group", http.StatusBadRequest)
+		return
+	}
+	// Лимит смены аватарки группы — тот же, что у group_update.
+	if h.RL != nil && !h.RL.Allow(clientID, "group_update") {
+		http.Error(w, "too many uploads", http.StatusTooManyRequests)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, MaxAvatarBytes+1))
+	if err != nil {
+		http.Error(w, "read body", http.StatusBadRequest)
+		return
+	}
+	if err := ValidateAvatar(body); err != nil {
+		switch err {
+		case ErrAvatarTooLarge:
+			http.Error(w, "avatar too large", http.StatusRequestEntityTooLarge)
+		case ErrAvatarNotSquare:
+			http.Error(w, "avatar must be square", http.StatusBadRequest)
+		default:
+			http.Error(w, "avatar must be jpeg", http.StatusBadRequest)
+		}
+		return
+	}
+	sum := sha256.Sum256(body)
+	version := hex.EncodeToString(sum[:])
+	if err := h.Avatars.Put(r.Context(), version, body); err != nil {
+		log.Printf("group avatar put %s: %v", version, err)
+		http.Error(w, "store error", http.StatusInternalServerError)
+		return
+	}
+	if err := h.Groups.SetAvatarVersion(chatID, version); err != nil {
+		log.Printf("group avatar save %s: %v", chatID, err)
+		http.Error(w, "group save error", http.StatusInternalServerError)
+		return
+	}
+	// Рассылка кадра group участникам группы.
+	if h.OnGroupAvatarChanged != nil {
+		h.OnGroupAvatarChanged(chatID, version)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"avatar_version": version,
+	})
+}
+
+// isGroupChat — групповой ли чат (тот же критерий, что в hub).
+func isGroupChat(chat chats.Chat) bool {
+	if len(chat.Members) > 2 {
+		return true
+	}
+	return strings.HasPrefix(chat.ChatID, "grp:")
+}
+
 // GET /avatar/{sha256} — скачивание аватарки.
 // Доступ: владелец версии (свой профиль) или участник общего с ним чата.
 // Аватарки не регистрируются в MemStore, поэтому проверка идёт по профилям.
@@ -317,12 +397,27 @@ func (h *Handlers) DownloadAvatar(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-// canAccessAvatar — владелец версии или участник общего с ним чата.
+// canAccessAvatar — доступ к аватарке по sha256:
+//   - аватарка пользователя: владелец или участник общего с ним чата;
+//   - аватарка группы: любой участник этой группы.
 func (h *Handlers) canAccessAvatar(clientID, sha string) bool {
-	if h.Profiles == nil || h.Chats == nil {
+	if h.Chats == nil {
 		return false
 	}
-	// Ищем владельца версии среди профилей.
+	// 1. Аватарка группы: ищем группу с такой версией.
+	if h.Groups != nil {
+		for chatID, g := range h.Groups.All() {
+			if g.AvatarVersion == sha {
+				if h.Chats.IsMember(chatID, clientID) {
+					return true
+				}
+			}
+		}
+	}
+	// 2. Аватарка пользователя: ищем владельца версии среди профилей.
+	if h.Profiles == nil {
+		return false
+	}
 	owner := ""
 	for id, p := range h.Profiles.All() {
 		if p.AvatarVersion == sha {

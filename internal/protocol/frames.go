@@ -140,6 +140,36 @@ type ChatView struct {
 	Members  []string        `json:"members"`
 	LastSeq  int64           `json:"last_seq"`
 	Presence map[string]bool `json:"presence"`
+	// Title и AvatarVersion — название и версия аватарки группы (для 1:1 пусто).
+	Title         string `json:"title,omitempty"`
+	AvatarVersion string `json:"avatar_version,omitempty"`
+}
+
+// GroupUpdateFrame — клиент меняет название и/или аватарку группы
+// (PROTOCOL.md §4.10). Пустое поле означает «не менять».
+type GroupUpdateFrame struct {
+	Type          string `json:"type"`
+	ChatID        string `json:"chat_id"`
+	Title         string `json:"title,omitempty"`
+	AvatarVersion string `json:"avatar_version,omitempty"`
+}
+
+// GroupUpdateResultFrame — ответ отправителю на group_update.
+// status: "ok" | "invalid_name" | "not_member" | "not_group".
+type GroupUpdateResultFrame struct {
+	Type          string `json:"type"`
+	ChatID        string `json:"chat_id"`
+	Title         string `json:"title"`
+	AvatarVersion string `json:"avatar_version"`
+	Status        string `json:"status"`
+}
+
+// GroupFrame — сервер → всем участникам группы: название/аватарка изменились.
+type GroupFrame struct {
+	Type          string `json:"type"`
+	ChatID        string `json:"chat_id"`
+	Title         string `json:"title"`
+	AvatarVersion string `json:"avatar_version"`
 }
 
 type ReadHWM struct {
