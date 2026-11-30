@@ -118,7 +118,7 @@ reason: invalid_token, proto_version_unsupported. После auth_err — зак
 
 - from берётся из auth-сессии, не из кадра.
 - client_msg_id — UUIDv4, генерирует клиент. Дедупликация при реконнекте.
-- enc — задел под E2E: сейчас "none", позже "aesgcm-v1".
+- enc — режим шифрования payload: "none" (plaintext), "aesgcm-v1" (симметричный, задел) или "signal" (E2E Signal, §4.10). Сервер payload не расшифровывает.
 - payload — строка. Лимит MAX_MSG_BYTES = 16 KB.
 - chat_id должен существовать и содержать отправителя — иначе unknown_chat / not_a_member.
 - reply_to / forwarded_from — опциональные, сервер не валидирует (пробрасывает).
@@ -397,6 +397,74 @@ Content-Type: image/jpeg
 по TTL. При старте сервер обнуляет `avatar_version` профилей, для которых
 файла аватарки нет на диске.
 
+### 4.10. E2E-ключи (Signal, pre-key bundle)
+
+Публикация и получение pre-key bundle'ов для E2E-шифрования (Signal Protocol).
+Сервер хранит bundle как непрозрачный JSON (не парсит, не расшифровывает).
+Источник истины — Redis (без TTL); память — зеркало. Без Redis bundle'ы
+живут только в памяти процесса.
+
+#### 4.10.1. Публикация (HTTP `POST /keys`)
+
+```
+POST /keys
+Authorization: Bearer <token>
+Content-Type: application/json
+
+<pre-key bundle: JSON, ≤ 64 KB>
+```
+
+- Тело — произвольный JSON (структура bundle'а — на клиенте, Signal).
+- client_id берётся из токена, не из тела.
+- Rate limit: 10/мин, burst 10 (на пользователя).
+- Повторная публикация перезаписывает предыдущий bundle.
+
+| Код | Значение |
+|---|---|
+| 200 | bundle сохранён |
+| 400 | пустое тело |
+| 401 | нет/неверный токен |
+| 429 | превышен лимит публикаций |
+| 500 | ошибка хранилища |
+
+#### 4.10.2. Получение (HTTP `GET /keys/{user_id}`)
+
+```
+GET /keys/bob
+Authorization: Bearer <token>
+```
+
+- Возвращает сохранённый bundle (JSON) с кодом 200.
+- 404 — у пользователя нет опубликованного bundle (клиент шлёт `key_request`).
+- 401 — нет/неверный токен.
+
+#### 4.10.3. Запрос переопубликации (WS `key_request`)
+
+Если bundle собеседника отсутствует (404) или устарел, клиент просит его
+переопубликовать:
+
+```json
+// клиент → сервер
+{"type":"key_request","to":"bob"}
+
+// сервер → адресату (bob), если он online
+{"type":"key_request","from":"alice"}
+```
+
+- Доставляется только если отправитель и адресат состоят в общем чате
+  (защита от спама); иначе молча игнорируется.
+- Если адресат offline — запрос не буферизуется: он опубликует bundle при
+  следующем коннекте, а отправитель повторит запрос.
+- Rate limit: как `presence_query` (2/сек, burst 5).
+
+#### 4.10.4. Правила
+
+1. Клиент публикует свой bundle при старте/первом коннекте (после auth_ok).
+2. Перед отправкой E2E-сообщения клиент получает bundle собеседника
+   (`GET /keys/{id}`); при 404 — шлёт `key_request` и повторяет позже.
+3. Сообщения с `enc:"signal"` сервер пробрасывает как обычные (payload —
+   непрозрачная строка, лимит 16 KB).
+
 ## 5. Подтверждения (ACK)
 
 ### 5.1. B → сервер (после локального сохранения msg)
@@ -505,8 +573,8 @@ ref — опциональный объект с идентификаторам�
 
 ## 10. Сводка кадров
 
-Клиент → сервер: auth, msg, msg_cancel, ack, read, reaction, presence_query, profile_update, pong
-Сервер → клиент: auth_ok / auth_err, presence, msg, msg_result, msg_cancel_result, ack, read, read_result, reaction, profile, profile_update_result, ping, error
+Клиент → сервер: auth, msg, msg_cancel, ack, read, reaction, presence_query, profile_update, group_update, key_request, pong
+Сервер → клиент: auth_ok / auth_err, presence, msg, msg_result, msg_cancel_result, ack, read, read_result, reaction, profile, profile_update_result, group, group_update_result, key_request, ping, error
 
 ## 11. Edge cases
 
@@ -578,7 +646,10 @@ Post-auth (по client_id):
 | read | 5 / сек | 10 | error rate_limited |
 | presence_query | 2 / сек | 5 | error rate_limited |
 | profile_update | 5 / мин | 5 | error rate_limited |
+| group_update | 5 / мин | 5 | error rate_limited |
 | avatar_upload (PUT /avatar) | 3 / мин | 3 | HTTP 429 |
+| keys_put (POST /keys) | 10 / мин | 10 | HTTP 429 |
+| key_request | 2 / сек | 5 | error rate_limited |
 
 Глобальные:
 | Лимит | Значение | При превышении |

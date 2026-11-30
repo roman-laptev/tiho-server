@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"messenger/internal/conn"
 	"messenger/internal/groups"
 	"messenger/internal/hub"
+	"messenger/internal/keystore"
 	"messenger/internal/logger"
 	"messenger/internal/media"
 	"messenger/internal/profile"
@@ -163,6 +165,13 @@ func main() {
 
 	rl := ratelimit.New(cfg.RateLimit)
 
+	// Хранилище pre-key bundle'ов (E2E). Redis — источник истины (без TTL),
+	// память — зеркало. Без Redis bundle'ы живут только в памяти.
+	keys := keystore.New(rdb)
+	if !keys.Available() {
+		log.Printf("keystore: redis unavailable, keys in-memory only")
+	}
+
 	h := hub.New(hub.Deps{
 		Users:          users,
 		Chats:          chatsRepo,
@@ -176,6 +185,7 @@ func main() {
 		Media:          mediaMem,
 		Profiles:       profiles,
 		Groups:         groupsStore,
+		Keys:           keys,
 	})
 
 	upgrader := websocket.Upgrader{
@@ -262,6 +272,57 @@ func main() {
 		}
 	})
 
+	// E2E-ключи: POST /keys — опубликовать свой pre-key bundle (тело — JSON),
+	// GET /keys/{user_id} — получить bundle собеседника (404 — нет ключей).
+	http.HandleFunc("/keys", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		clientID, ok := authenticate(r, users)
+		if !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		// Лимит публикаций: 10/мин на пользователя.
+		if !rl.Allow(clientID, "keys_put") {
+			http.Error(w, "too many requests", http.StatusTooManyRequests)
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, 64*1024))
+		if err != nil || len(body) == 0 {
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		if err := keys.Put(r.Context(), clientID, body); err != nil {
+			http.Error(w, "store error", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	http.HandleFunc("/keys/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		if _, ok := authenticate(r, users); !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		userID := strings.TrimPrefix(r.URL.Path, "/keys/")
+		if userID == "" || strings.Contains(userID, "/") {
+			http.NotFound(w, r)
+			return
+		}
+		bundle, ok := keys.Get(r.Context(), userID)
+		if !ok {
+			http.Error(w, "keys not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(bundle)
+	})
+
 	srv := &http.Server{Addr: cfg.ListenAddr}
 	go func() {
 		log.Printf("listening on %s", cfg.ListenAddr)
@@ -277,6 +338,15 @@ func main() {
 	cleanerCancel()
 	h.Shutdown()
 	_ = srv.Shutdown(context.Background())
+}
+
+// authenticate — проверка Authorization: Bearer <token> (как в media.Handlers).
+func authenticate(r *http.Request, users *auth.Users) (string, bool) {
+	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if tok == "" {
+		return "", false
+	}
+	return users.Authenticate(tok)
 }
 
 func remoteIP(r *http.Request) string {

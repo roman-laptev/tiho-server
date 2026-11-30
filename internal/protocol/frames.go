@@ -98,6 +98,15 @@ type ProfileUpdateFrame struct {
 	DisplayName string `json:"display_name"`
 }
 
+// KeyRequestFrame — клиент просит собеседника переопубликовать свой
+// pre-key bundle (E2E). Используется, когда GET /keys/{to} вернул 404
+// (сервер/Redis потерял ключи). Сервер доставляет адресату кадр
+// KeyRequestOutFrame, если тот онлайн.
+type KeyRequestFrame struct {
+	Type string `json:"type"`
+	To   string `json:"to"`
+}
+
 // ---- Сервер → клиент ----
 
 type AuthOKFrame struct {
@@ -133,6 +142,13 @@ type ProfileFrame struct {
 	ClientID      string `json:"client_id"`
 	DisplayName   string `json:"display_name"`
 	AvatarVersion string `json:"avatar_version"`
+}
+
+// KeyRequestOutFrame — сервер → адресату: собеседник просит переопубликовать
+// pre-key bundle (E2E). Клиент в ответ делает POST /keys со своим bundle.
+type KeyRequestOutFrame struct {
+	Type string `json:"type"`
+	From string `json:"from"`
 }
 
 type ChatView struct {
@@ -265,6 +281,16 @@ type ErrorFrame struct {
 	RetryAfterMS int64  `json:"retry_after_ms,omitempty"`
 	Message      string `json:"message,omitempty"`
 }
+
+// Значения поля enc в кадрах msg (PROTOCOL.md §4.2).
+const (
+	// EncNone — открытый текст (payload — JSON/строка как есть).
+	EncNone = "none"
+	// EncAESGCM — устаревший вариант (оставлен для совместимости).
+	EncAESGCM = "aesgcm-v1"
+	// EncSignal — E2E через libsignal (payload — base64 шифротекста).
+	EncSignal = "signal"
+)
 
 const (
 	ErrInvalidToken      = "invalid_token"

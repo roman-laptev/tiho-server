@@ -282,6 +282,18 @@ func (c *Conn) ReadLoop() {
 			// Rate-limit проверяется внутри OnGroupUpdate (после проверки
 			// членства), чтобы не тратить лимит на чужие чаты.
 			c.hub.OnGroupUpdate(c, &f)
+		case "key_request":
+			var f protocol.KeyRequestFrame
+			if err := json.Unmarshal(data, &f); err != nil {
+				c.sendError(protocol.ErrBadRequest, nil, 0)
+				continue
+			}
+			// Лимит: не чаще presence_query (защита от спама запросами ключей).
+			if !c.hub.RateLimit().Allow(from, "presence_query") {
+				c.sendError(protocol.ErrRateLimited, nil, 0)
+				continue
+			}
+			c.hub.OnKeyRequest(c, &f)
 		case "pong":
 			// Pong — признак активности: обновляем last_seen.
 			c.hub.Touch(from)

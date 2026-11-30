@@ -122,6 +122,9 @@ func (l *Limiter) Allow(clientID, action string) bool {
 	case "avatar_upload":
 		// Загрузка аватарки — редкая операция: 3/мин, burst 3.
 		rate, burst = l.cfg.AvatarPerMin/60.0, l.cfg.AvatarBurst
+	case "keys_put":
+		// Публикация pre-key bundle (E2E): 10/мин, burst 10.
+		rate, burst = 10.0/60.0, 10
 	default:
 		return false
 	}

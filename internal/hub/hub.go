@@ -12,6 +12,7 @@ import (
 	"messenger/internal/chats"
 	"messenger/internal/config"
 	"messenger/internal/groups"
+	"messenger/internal/keystore"
 	"messenger/internal/logger"
 	"messenger/internal/media"
 	"messenger/internal/profile"
@@ -48,6 +49,8 @@ type Deps struct {
 	Profiles *profile.Store
 	// Groups — названия и аватарки групповых чатов. Может быть nil.
 	Groups *groups.Store
+	// Keys — опубликованные pre-key bundle'ы (E2E). Может быть nil.
+	Keys *keystore.Store
 }
 
 type Hub struct {
@@ -235,7 +238,7 @@ func (h *Hub) OnMsg(c Conn, f *protocol.MsgFrame) {
 		h.sendError(c, protocol.ErrMsgTooLarge, &protocol.Ref{ChatID: f.ChatID, ClientMsgID: f.ClientMsgID})
 		return
 	}
-	if f.Enc != "none" && f.Enc != "aesgcm-v1" {
+	if f.Enc != protocol.EncNone && f.Enc != protocol.EncAESGCM && f.Enc != protocol.EncSignal {
 		h.sendError(c, protocol.ErrBadRequest, &protocol.Ref{ChatID: f.ChatID, ClientMsgID: f.ClientMsgID})
 		return
 	}
@@ -588,6 +591,25 @@ func (h *Hub) OnPresenceQuery(c Conn, f *protocol.PresenceQueryFrame) {
 		Online:   online,
 		TS:       time.Now().UnixMilli(),
 		LastSeen: lastSeen,
+	})
+}
+
+// OnKeyRequest — собеседник просит переопубликовать pre-key bundle (E2E).
+// Доставляем запрос адресату, только если он состоит с отправителем в общем
+// чате (защита от спама). Если адресат офлайн — игнорируем: он опубликует
+// bundle при следующем коннекте (auth_ok), а отправитель повторит запрос.
+func (h *Hub) OnKeyRequest(c Conn, f *protocol.KeyRequestFrame) {
+	from := c.ClientID()
+	if f.To == "" || f.To == from {
+		return
+	}
+	if !h.shareChat(from, f.To) {
+		// Не общий чат — молча игнорируем (не раскрываем существование).
+		return
+	}
+	h.sendToClient(f.To, protocol.KeyRequestOutFrame{
+		Type: "key_request",
+		From: from,
 	})
 }
 
