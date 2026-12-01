@@ -18,6 +18,11 @@ type BlobMeta struct {
 	Size    int64    `json:"size"`
 	Chats   []string `json:"chats"`
 	Created int64    `json:"created"` // unix ms
+	// BlobSHA256 — sha256 зашифрованного тела (шифротекста), которое лежит
+	// на диске. Ключ blob'а (имя файла) — sha256 ОРИГИНАЛА (для дедупа),
+	// а это поле позволяет проверить, что при повторной загрузке того же
+	// оригинала пришёл тот же шифротекст (иначе — 409 Conflict).
+	BlobSHA256 string `json:"blob_sha256,omitempty"`
 }
 
 // MetaStore — хранилище метаданных blob'ов на диске.
@@ -31,6 +36,10 @@ type MetaStore interface {
 	SetOwnerIfAbsent(sha256, clientID string, size int64) (bool, error)
 	// AddChat добавляет чат в список (идемпотентно).
 	AddChat(sha256, chatID string) error
+	// SetBlobSHA256 записывает sha256 зашифрованного тела (шифротекста).
+	// Используется при загрузке, чтобы при повторной загрузке того же
+	// оригинала проверить совпадение шифротекста (иначе — 409 Conflict).
+	SetBlobSHA256(sha256, blobSHA256 string) error
 	// Delete удаляет метаданные.
 	Delete(sha256 string) error
 	// List обходит все метаданные (для построения MemStore при старте).
@@ -131,6 +140,25 @@ func (s *DiskMetaStore) AddChat(sha256, chatID string) error {
 		}
 	}
 	m.Chats = append(m.Chats, chatID)
+	return s.putLocked(sha256, m)
+}
+
+// SetBlobSHA256 записывает sha256 шифротекста в .meta (создаёт запись,
+// если её ещё нет). Идемпотентно: повторная запись того же значения — no-op.
+func (s *DiskMetaStore) SetBlobSHA256(sha256, blobSHA256 string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok, err := s.Get(sha256)
+	if err != nil {
+		return err
+	}
+	if ok && m.BlobSHA256 == blobSHA256 {
+		return nil // уже записано
+	}
+	if !ok {
+		m.Created = time.Now().UnixMilli()
+	}
+	m.BlobSHA256 = blobSHA256
 	return s.putLocked(sha256, m)
 }
 
@@ -241,6 +269,9 @@ func (n *NoopMetaStore) SetOwnerIfAbsent(sha256, clientID string, size int64) (b
 	return false, nil
 }
 func (n *NoopMetaStore) AddChat(sha256, chatID string) error { return nil }
-func (n *NoopMetaStore) Delete(sha256 string) error          { return nil }
-func (n *NoopMetaStore) List() (map[string]BlobMeta, error)  { return map[string]BlobMeta{}, nil }
-func (n *NoopMetaStore) Repair() (int, int, error)           { return 0, 0, nil }
+func (n *NoopMetaStore) SetBlobSHA256(sha256, blobSHA256 string) error {
+	return nil
+}
+func (n *NoopMetaStore) Delete(sha256 string) error         { return nil }
+func (n *NoopMetaStore) List() (map[string]BlobMeta, error) { return map[string]BlobMeta{}, nil }
+func (n *NoopMetaStore) Repair() (int, int, error)          { return 0, 0, nil }

@@ -55,7 +55,17 @@ func (h *Handlers) auth(r *http.Request) (string, bool) {
 	return id, ok
 }
 
-// POST /media?sha256=... (upload, тело — байты)
+// POST /media?sha256=<оригинал>&blob_sha256=<хэш_тела> (upload).
+//
+// Гибридная схема E2E-медиа:
+//   - sha256 — sha256 ОРИГИНАЛА (открытого файла). Это ключ дедупа и blob_id.
+//   - blob_sha256 — sha256 ТЕЛА запроса (шифротекста). Сервер проверяет
+//     целостность тела по нему: если файл исказится при передаче, сервер
+//     не сохранит мусор (клиент не смог бы его расшифровать).
+//
+// Дедуп: если blob с таким sha256 уже есть — возвращаем существующий
+// media_id, новую копию не пишем. При этом сверяем blob_sha256 с тем, что
+// уже сохранён в .meta: если шифротекст другой (другой ключ/IV) — 409 Conflict.
 func (h *Handlers) Upload(w http.ResponseWriter, r *http.Request) {
 	if !h.available(w) {
 		return
@@ -75,6 +85,11 @@ func (h *Handlers) Upload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "sha256 required", http.StatusBadRequest)
 		return
 	}
+	blobSHA := r.URL.Query().Get("blob_sha256")
+	if blobSHA == "" || len(blobSHA) != 64 {
+		http.Error(w, "blob_sha256 required", http.StatusBadRequest)
+		return
+	}
 	maxBytes := int64(h.Cfg.Media.MaxFileSizeMB) * 1024 * 1024
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
 	if err != nil {
@@ -85,14 +100,30 @@ func (h *Handlers) Upload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
 		return
 	}
-	// Проверка sha256 на сервере (защита от подмены)
-	if !verifySHA256(body, sha) {
-		http.Error(w, "sha256 mismatch", http.StatusBadRequest)
+	// Проверка целостности ТЕЛА по blob_sha256 (защита от искажения при передаче).
+	if !verifySHA256(body, blobSHA) {
+		http.Error(w, "blob_sha256 mismatch", http.StatusBadRequest)
 		return
 	}
-	// Квота: проверяем ДО записи, но только если blob новый (дедуп не тратит место).
-	isNew := !h.Store.Exists(r.Context(), sha)
-	if isNew && h.Mem != nil && h.Cfg.Media.QuotaMB > 0 {
+	// Дедуп по sha256 оригинала: если blob уже есть — сверяем шифротекст.
+	if h.Store.Exists(r.Context(), sha) {
+		if h.Meta != nil {
+			if m, ok, err := h.Meta.Get(sha); err == nil && ok && m.BlobSHA256 != "" && m.BlobSHA256 != blobSHA {
+				// Тот же оригинал, но другой шифротекст — конфликт версий.
+				http.Error(w, "blob conflict", http.StatusConflict)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"media_id": sha,
+			"size":     len(body),
+			"dedup":    true,
+		})
+		return
+	}
+	// Квота: проверяем ДО записи (blob новый — дедуп не тратит место).
+	if h.Mem != nil && h.Cfg.Media.QuotaMB > 0 {
 		used := h.Mem.Quota(clientID)
 		limit := int64(h.Cfg.Media.QuotaMB) * 1024 * 1024
 		if used+int64(len(body)) > limit {
@@ -112,6 +143,12 @@ func (h *Handlers) Upload(w http.ResponseWriter, r *http.Request) {
 			log.Printf("media meta owner %s: %v", sha, err)
 		} else if assigned {
 			log.Printf("media owner %s = %s", sha, clientID)
+		}
+	}
+	// Запоминаем sha256 шифротекста — для сверки при повторной загрузке.
+	if h.Meta != nil {
+		if err := h.Meta.SetBlobSHA256(sha, blobSHA); err != nil {
+			log.Printf("media meta blob_sha256 %s: %v", sha, err)
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")

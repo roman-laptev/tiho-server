@@ -27,7 +27,9 @@ func uploadReq(t *testing.T, h *Handlers, token string, data []byte) int {
 	t.Helper()
 	sum := sha256.Sum256(data)
 	sha := hex.EncodeToString(sum[:])
-	req := httptest.NewRequest(http.MethodPost, "/media?sha256="+sha, strings.NewReader(string(data)))
+	// В тестах квоты тело = данные, поэтому sha256 оригинала и blob_sha256
+	// (хэш тела) совпадают — это допустимый частный случай гибридной схемы.
+	req := httptest.NewRequest(http.MethodPost, "/media?sha256="+sha+"&blob_sha256="+sha, strings.NewReader(string(data)))
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
 	h.Upload(rec, req)

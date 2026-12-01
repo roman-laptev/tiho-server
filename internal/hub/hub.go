@@ -238,7 +238,7 @@ func (h *Hub) OnMsg(c Conn, f *protocol.MsgFrame) {
 		h.sendError(c, protocol.ErrMsgTooLarge, &protocol.Ref{ChatID: f.ChatID, ClientMsgID: f.ClientMsgID})
 		return
 	}
-	if f.Enc != protocol.EncNone && f.Enc != protocol.EncAESGCM && f.Enc != protocol.EncSignal {
+	if f.Enc != protocol.EncNone && f.Enc != protocol.EncAESGCM && f.Enc != protocol.EncSignal && f.Enc != protocol.EncSkdm {
 		h.sendError(c, protocol.ErrBadRequest, &protocol.Ref{ChatID: f.ChatID, ClientMsgID: f.ClientMsgID})
 		return
 	}
@@ -294,13 +294,21 @@ func (h *Hub) OnMsg(c Conn, f *protocol.MsgFrame) {
 	// MemStore пишет .meta (источник истины) и обновляет память.
 	// Blob хранится один раз, чатов может быть много.
 	if len(f.Media) > 0 {
+		// Клиент кладёт идентификатор blob'а в поле `blob_id` (см. media map
+		// в media_service.dart). `media_id` оставлен как фолбэк для
+		// совместимости со старыми клиентами/тестами.
 		var m struct {
+			BlobID  string `json:"blob_id"`
 			MediaID string `json:"media_id"`
 		}
-		if err := json.Unmarshal(f.Media, &m); err == nil && m.MediaID != "" {
-			if h.deps.Media != nil {
-				if err := h.deps.Media.AddChat(m.MediaID, f.ChatID); err != nil {
-					log.Printf("media add chat %s -> %s: %v", m.MediaID, f.ChatID, err)
+		if err := json.Unmarshal(f.Media, &m); err == nil {
+			id := m.BlobID
+			if id == "" {
+				id = m.MediaID
+			}
+			if id != "" && h.deps.Media != nil {
+				if err := h.deps.Media.AddChat(id, f.ChatID); err != nil {
+					log.Printf("media add chat %s -> %s: %v", id, f.ChatID, err)
 				}
 			}
 		}

@@ -290,6 +290,10 @@ const (
 	EncAESGCM = "aesgcm-v1"
 	// EncSignal — E2E через libsignal (payload — base64 шифротекста).
 	EncSignal = "signal"
+	// EncSkdm — служебный кадр с Sender Key Distribution Message для групп
+	// (payload — SKDM, зашифрованный 1:1 через Signal). Сервер пересылает
+	// его как обычное сообщение, не заглядывая внутрь.
+	EncSkdm = "skdm"
 )
 
 const (
