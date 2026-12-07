@@ -7,10 +7,8 @@ WebSocket-relay для мессенджера с 1:1-чатами и групп�
 `payload` не парсится: переписка шифруется E2E (libsignal, `enc: "signal"` /
 `"skdm"`; медиа — AES-256-GCM отдельным ключом внутри E2E-сообщения).
 
-Полный контракт — в [PROTOCOL.md](PROTOCOL.md), обоснования решений — в
-[ARCHITECTURE.md](ARCHITECTURE.md). Важно: разделы PROTOCOL.md о базовой версии
-(личные чаты, медиа и E2E как «future») ещё не актуализированы — фактическое
-поведение см. в коде (`internal/hub`, `internal/protocol`, `internal/media`).
+Полный контракт — в [PROTOCOL.md](PROTOCOL.md) (кадры, группы, E2E, медиа,
+ошибки), обоснования решений — в [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Требования
 

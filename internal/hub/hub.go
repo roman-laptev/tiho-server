@@ -687,7 +687,7 @@ func isGroupChat(chat chats.Chat) bool {
 }
 
 // OnGroupUpdate меняет название и/или аватарку группы и рассылает кадр group
-// всем участникам (PROTOCOL.md §4.10). Менять может любой участник группы.
+// всем участникам (PROTOCOL.md §4.11). Менять может любой участник группы.
 func (h *Hub) OnGroupUpdate(c Conn, f *protocol.GroupUpdateFrame) {
 	from := c.ClientID()
 

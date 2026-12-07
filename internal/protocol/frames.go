@@ -162,7 +162,7 @@ type ChatView struct {
 }
 
 // GroupUpdateFrame — клиент меняет название и/или аватарку группы
-// (PROTOCOL.md §4.10). Пустое поле означает «не менять».
+// (PROTOCOL.md §4.11). Пустое поле означает «не менять».
 type GroupUpdateFrame struct {
 	Type          string `json:"type"`
 	ChatID        string `json:"chat_id"`
