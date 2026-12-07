@@ -1,10 +1,16 @@
-# Messenger MVP server
+# Сервер «Тихого мессенджера»
 
-Тонкий WebSocket-relay для кастомного мессенджера (1-1). История — только на клиентах,
-сервер хранит транзитный `msg`-буфер (TTL), `read_hwm` (high-water mark прочтения),
-`seq`-счётчики и presence.
+WebSocket-relay для мессенджера с 1:1-чатами и группами плюс HTTP для медиа,
+аватарок и pre-key bundle'ов. История — только на клиентах, сервер хранит
+транзитный `msg`-буфер (TTL), `read_hwm` (high-water mark прочтения),
+`seq`-счётчики, presence, название/аватарку групп и pre-key bundle'ы.
+`payload` не парсится: переписка шифруется E2E (libsignal, `enc: "signal"` /
+`"skdm"`; медиа — AES-256-GCM отдельным ключом внутри E2E-сообщения).
 
-Полный контракт — в [PROTOCOL.md](PROTOCOL.md), обоснования решений — в [ARCHITECTURE.md](ARCHITECTURE.md).
+Полный контракт — в [PROTOCOL.md](PROTOCOL.md), обоснования решений — в
+[ARCHITECTURE.md](ARCHITECTURE.md). Важно: разделы PROTOCOL.md о базовой версии
+(личные чаты, медиа и E2E как «future») ещё не актуализированы — фактическое
+поведение см. в коде (`internal/hub`, `internal/protocol`, `internal/media`).
 
 ## Требования
 
@@ -57,10 +63,12 @@ offline — ошибка `buffer_unavailable`.
 
 ## Тесты
 
-    go test ./internal/hub/ -v
+    go test ./... -v
 
-12 тестов: auth, presence, online-доставка, ack, read, unknown_chat, rate_limit,
-supersede, offline-буфер, дедуп `seen`, `read_hwm`.
+Тесты по пакетам: `internal/hub` (26: auth, presence, online-доставка, `ack`,
+`read`, `unknown_chat`, rate_limit, supersede, offline-буфер, дедуп `seen`,
+`read_hwm`, группы, `key_request`), `internal/groups`, `internal/keystore`,
+`internal/media`, `internal/profile`, `internal/seq`.
 
 Тесты с Redis (`TestOfflineBuffer`, `TestSeenDedup`, `TestReadHWMPersisted`)
 **скипаются**, если Redis недоступен (`t.Skip`). Так что `go test` работает и без Redis,
@@ -84,6 +92,23 @@ supersede, offline-буфер, дедуп `seen`, `read_hwm`.
 `users.json` и `chats.json` — админские статические файлы. В репозиторий не коммитятся
 (в `.gitignore`); шаблоны — `users.example.json`, `chats.example.json`.
 
+## HTTP-эндпоинты
+
+Все, кроме WebSocket, требуют `Authorization: Bearer <token>`.
+
+- `GET /ws` — WebSocket с кадрами протокола (см. [PROTOCOL.md](PROTOCOL.md)).
+- `POST /keys` — публикация своего pre-key bundle (тело — JSON, ≤64 КБ,
+  лимит 10/мин на пользователя).
+- `GET /keys/{client_id}` — скачивание bundle собеседника (404 — ключей нет).
+- `POST /media?sha256=<оригинал>&blob_sha256=<тело>` — upload медиа
+  (E2E-шифротекст; `sha256` — ключ дедупа, `blob_sha256` — проверка целостности).
+- `GET /media/{sha256}` — download медиа (доступ по общему чату),
+  `HEAD /media/{sha256}` — проверка наличия,
+  `POST /media/{sha256}/touch` — продлить TTL (только владелец).
+- `PUT /avatar` — загрузка аватарки (JPEG-квадрат ≤256 КБ), `GET /avatar/{sha256}` —
+  скачивание (доступ по общему чату).
+- `GET /avatar/` и `/media/` без параметров — 404.
+
 ## Проверка через wscat
 
     npm i -g wscat
@@ -98,22 +123,28 @@ supersede, offline-буфер, дедуп `seen`, `read_hwm`.
 - Не хранит историю сообщений (только транзитный `msg`-буфер с TTL).
 - Не парсит и не расшифровывает `payload`.
 - Не поддерживает мультиустройство (одно соединение на `client_id`).
-- Не создаёт чаты в рантайме (только админ через `chats.json`).
+- Не создаёт чаты в рантайме: состав задаёт админ в `chats.json`. Название и
+  аватарку группы клиент менять может (`group_update` → `groups.json`).
 
 Подробнее — PROTOCOL.md §12.
 
 ## Структура
 
-    cmd/server/main.go        — точка входа, флаг -v, graceful shutdown
+    cmd/server/main.go        — точка входа, флаг -v, HTTP-маршруты, graceful shutdown
     internal/protocol/        — типы кадров, коды ошибок
     internal/conn/            — одно WebSocket-соединение (read/write loops)
     internal/hub/             — реестр соединений, presence, обработка кадров
     internal/auth/            — users.json, токен → client_id
     internal/chats/           — chats.json, membership
+    internal/config/          — config.json
     internal/buffer/          — msg-буфер (Redis + Noop) и seen-дедуп
     internal/readstore/       — read_hwm (Redis + Noop)
     internal/seq/             — seq-счётчики в памяти
     internal/ratelimit/       — token bucket (pre/post-auth)
     internal/logger/          — verbose-логирование
-    internal/media/           — blob'ы на диске: .meta + MemStore, janitor по TTL
+    internal/media/           — blob'ы на диске: .meta + MemStore, janitor по TTL,
+                                аватарки (JPEG, sha256-версии)
+    internal/profile/         — имена и аватарки пользователей (profiles.json)
+    internal/groups/          — название и аватарка групп (groups.json)
+    internal/keystore/        — pre-key bundle'ы клиентов (`/keys`)
     internal/testclient/      — headless-клиент для тестов
