@@ -87,6 +87,23 @@ type PresenceQueryFrame struct {
 	ClientID string `json:"client_id"`
 }
 
+// TypingFrame — клиент сообщает, что печатает в чате (PROTOCOL.md §4.12).
+// Кадр эфемерный: сервер его не буферизует и не хранит.
+type TypingFrame struct {
+	Type   string `json:"type"`
+	ChatID string `json:"chat_id"`
+}
+
+// TypingOutFrame — сервер → остальным участникам чата: кто-то печатает.
+// ServerTS — серверное время события (мс, Unix epoch). TTL индикатора
+// держит клиент, сервер состояние не хранит.
+type TypingOutFrame struct {
+	Type     string `json:"type"`
+	ChatID   string `json:"chat_id"`
+	From     string `json:"from"`
+	ServerTS int64  `json:"server_ts"`
+}
+
 type PongFrame struct {
 	Type string `json:"type"`
 	TS   int64  `json:"ts"`

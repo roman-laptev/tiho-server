@@ -146,14 +146,15 @@ TTL считается **от mtime файла**, а не от времени з
 
 ## 10. Тесты
 
-Headless-клиент (internal/testclient) + 26 тестов в `internal/hub`:
+Headless-клиент (internal/testclient) + 32 теста в `internal/hub`:
 - auth (ok/invalid/limits), presence и presence_query, last_seen, online-доставка,
   offline-буфер, дедуп seen, ack, read_hwm и read-релей, msg_cancel (offline/
   delivered/not_found), unknown_chat, rate_limited, supersede, graceful shutdown,
-  группы (доставка), профили (update/broadcast/invalid_name), буфер (global/frame).
+  группы (доставка), профили (update/broadcast/invalid_name), буфер (global/frame),
+  typing (доставка, группа, не-член, неизвестный чат, лимит, не трогает last_seen).
 
 Пакетные тесты: `media` (доступ, квоты, cleanup, аватарки, HTTP), `keystore`,
-`profile`, `groups`, `seq`. Всего ~74 теста.
+`profile`, `groups`, `seq`. Всего ~80 тестов.
 
 Тесты, которым нужен Redis, скипаются, если он недоступен (t.Skip), поэтому
 `go test ./...` проходит и без Redis.
@@ -164,7 +165,8 @@ Headless-клиент (internal/testclient) + 26 тестов в `internal/hub`:
 seq.InitFrom, Flutter-клиент (реакции, reply/forward, медиа, темы), медиа-слой
 (upload/download, квоты, cleanup, аватарки), E2E (libsignal: PQXDH + Double
 Ratchet, Sender Keys для групп), профили, группы (название/аватарка),
-pre-key bundle'ы (`/keys` + `key_request`).
+pre-key bundle'ы (`/keys` + `key_request`), индикатор набора (`typing` —
+эфемерный сигнал, PROTOCOL.md §4.12).
 
 Дальше:
 1. Persistence read_hwm: ReadStore → SQLite / Redis+AOF (сейчас Redis без AOF — known limitation).
@@ -184,3 +186,20 @@ GET `/keys/{id}`, PROTOCOL.md §4.10) и не участвует в рукопо
 - Bundle — не секрет (публичные pre-keys), поэтому Redis без TTL и без шифрования достаточен.
 - Потеря bundle'ов при рестарте Redis не ломает протокол: клиенты переопубликуют их при коннекте, а отправитель получит 404 и дошлёт `key_request`.
 - Доверие к ключам — TOFU на клиенте; верификация fingerprint/QR — следующий шаг (см. §11).
+
+## 13. Индикатор набора — эфемерный сигнал, не состояние
+
+`typing` (PROTOCOL.md §4.12) сознательно сделан «выстрелил и забыл»:
+
+- **Не буферизуется и не хранится.** Индикатор живёт 5 секунд; держать его
+  в Redis/БД бессмысленно — к моменту следующего коннекта получателя он
+  заведомо устарел. Сервер только рассылает кадр тем, кто сейчас online.
+- **Нет отдельного `typing_stop`.** Клиент шлёт кадр не чаще 1 раза в 3 с,
+  получатель гасит индикатор по TTL (5 с > 3 с, поэтому не мигает).
+  Кадр «перестал печатать» — лишний трафик без выгоды.
+- **Молчаливый дроп для не-членов.** Как `key_request`: ответ
+  `not_a_member`/`unknown_chat` позволил бы перебирать существование чатов.
+- **Не E2E.** Payload отсутствует; сервер видит лишь факт набора в
+  конкретном чате — это метаданные, как presence.
+- **Свой лимит — 1 кадр / 3 с, burst 2.** Клиент и сервер используют один
+  шаг, а burst прощает дребезг сети на границе окна.

@@ -262,6 +262,19 @@ func (c *Conn) ReadLoop() {
 				continue
 			}
 			c.hub.OnPresenceQuery(c, &f)
+		case "typing":
+			var f protocol.TypingFrame
+			if err := json.Unmarshal(data, &f); err != nil {
+				c.sendError(protocol.ErrBadRequest, nil, 0)
+				continue
+			}
+			// Эфемерный кадр: при превышении лимита отвечаем ошибкой,
+			// клиент её игнорирует (индикатор гаснет по TTL).
+			if !c.hub.RateLimit().Allow(from, "typing") {
+				c.sendError(protocol.ErrRateLimited, nil, 0)
+				continue
+			}
+			c.hub.OnTyping(c, &f)
 		case "profile_update":
 			var f protocol.ProfileUpdateFrame
 			if err := json.Unmarshal(data, &f); err != nil {

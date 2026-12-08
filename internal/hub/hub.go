@@ -602,6 +602,30 @@ func (h *Hub) OnPresenceQuery(c Conn, f *protocol.PresenceQueryFrame) {
 	})
 }
 
+// OnTyping пересылает индикатор набора остальным участникам чата
+// (PROTOCOL.md §4.12). Кадр эфемерный: ничего не буферизуем, в Redis/БД
+// не пишем, last_seen не обновляем. Не-член и неизвестный чат — молча
+// игнорируем, чтобы не раскрывать существование чатов.
+func (h *Hub) OnTyping(c Conn, f *protocol.TypingFrame) {
+	from := c.ClientID()
+	chat, ok := h.deps.Chats.Get(f.ChatID)
+	if !ok || !h.deps.Chats.IsMember(f.ChatID, from) {
+		return
+	}
+	now := time.Now().UnixMilli()
+	for _, m := range chat.Members {
+		if m == from {
+			continue
+		}
+		h.sendToClient(m, protocol.TypingOutFrame{
+			Type:     "typing",
+			ChatID:   f.ChatID,
+			From:     from,
+			ServerTS: now,
+		})
+	}
+}
+
 // OnKeyRequest — собеседник просит переопубликовать pre-key bundle (E2E).
 // Доставляем запрос адресату, только если он состоит с отправителем в общем
 // чате (защита от спама). Если адресат офлайн — игнорируем: он опубликует

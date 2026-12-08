@@ -30,11 +30,15 @@ import (
 )
 
 const (
-	chatID     = "dm:alice:bob"
-	aliceToken = "alice-secret"
-	bobToken   = "bob-secret"
-	aliceID    = "alice"
-	bobID      = "bob"
+	chatID        = "dm:alice:bob"
+	aliceToken    = "alice-secret"
+	bobToken      = "bob-secret"
+	deepseekToken = "deepseek-secret"
+	carolToken    = "carol-secret"
+	aliceID       = "alice"
+	bobID         = "bob"
+	deepseekID    = "deepseek"
+	carolID       = "carol"
 )
 
 func testServer(t *testing.T) (*httptest.Server, *hub.Hub) {
@@ -50,7 +54,8 @@ func testServerWithReadStore(t *testing.T, rs readstore.ReadStore) (*httptest.Se
 	users, err := auth.LoadUsers(writeTempFile(t, "users.json", `[
 		{"client_id":"alice","secret":"alice-secret"},
 		{"client_id":"bob","secret":"bob-secret"},
-		{"client_id":"deepseek","secret":"deepseek-secret"}
+		{"client_id":"deepseek","secret":"deepseek-secret"},
+		{"client_id":"carol","secret":"carol-secret"}
 	]`))
 	if err != nil {
 		t.Fatalf("users: %v", err)
@@ -75,6 +80,8 @@ func testServerWithReadStore(t *testing.T, rs readstore.ReadStore) (*httptest.Se
 			ReadBurst:             10,
 			PresencePerSec:        2,
 			PresenceBurst:         5,
+			TypingPerSec:          1,
+			TypingBurst:           2,
 			ProfilePerMin:         60,
 			ProfileBurst:          10,
 			PreAuthConnsPerMin:    1000,
@@ -1171,5 +1178,191 @@ func TestUnauthSocketLimit(t *testing.T) {
 	}
 	if _, err := third.DecodeAuthOK(); err != nil {
 		t.Fatalf("third auth_ok: %v", err)
+	}
+}
+
+// ---- typing: индикатор набора (PROTOCOL.md §4.12) ----
+
+// sendTyping отправляет кадр typing.
+func sendTyping(t *testing.T, c *testclient.Client, chatID string) {
+	t.Helper()
+	if err := c.SendRaw(map[string]any{"type": "typing", "chat_id": chatID}); err != nil {
+		t.Fatalf("send typing: %v", err)
+	}
+}
+
+// decodeTyping ждёт кадр typing и разбирает его.
+func decodeTyping(c *testclient.Client) (*protocol.TypingOutFrame, error) {
+	raw, err := c.Wait("typing")
+	if err != nil {
+		return nil, err
+	}
+	var f protocol.TypingOutFrame
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+// authAs аутентифицирует клиента и возвращает auth_ok.
+func authAs(t *testing.T, c *testclient.Client, token string) *protocol.AuthOKFrame {
+	t.Helper()
+	if err := c.Auth(token); err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+	ok, err := c.DecodeAuthOK()
+	if err != nil {
+		t.Fatalf("auth_ok: %v", err)
+	}
+	return ok
+}
+
+// TestTypingDelivery — в 1:1 индикатор доходит до собеседника,
+// но не возвращается отправителю.
+func TestTypingDelivery(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	bob := mustDial(t, srv.URL)
+	defer bob.Close()
+	authBoth(t, alice, bob)
+
+	sendTyping(t, alice, chatID)
+
+	f, err := decodeTyping(bob)
+	if err != nil {
+		t.Fatalf("bob typing: %v", err)
+	}
+	if f.ChatID != chatID || f.From != aliceID || f.ServerTS == 0 {
+		t.Fatalf("bad frame: %+v", f)
+	}
+	if err := alice.WaitNoFrame("typing", 200*time.Millisecond); err != nil {
+		t.Fatalf("sender should not receive own typing: %v", err)
+	}
+}
+
+// TestTypingGroup — в группе индикатор получают все участники, кроме автора.
+func TestTypingGroup(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	bob := mustDial(t, srv.URL)
+	defer bob.Close()
+	ds := mustDial(t, srv.URL)
+	defer ds.Close()
+	authAs(t, alice, aliceToken)
+	authAs(t, bob, bobToken)
+	authAs(t, ds, deepseekToken)
+
+	sendTyping(t, alice, "grp:team")
+
+	for name, c := range map[string]*testclient.Client{"bob": bob, "deepseek": ds} {
+		f, err := decodeTyping(c)
+		if err != nil {
+			t.Fatalf("%s typing: %v", name, err)
+		}
+		if f.ChatID != "grp:team" || f.From != aliceID {
+			t.Fatalf("%s bad frame: %+v", name, f)
+		}
+	}
+	if err := alice.WaitNoFrame("typing", 200*time.Millisecond); err != nil {
+		t.Fatalf("author should not receive own typing: %v", err)
+	}
+}
+
+// TestTypingNotMember — кадр от пользователя вне чата не рассылается,
+// и ошибка отправителю не приходит (чтобы не раскрывать чужие чаты).
+func TestTypingNotMember(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	bob := mustDial(t, srv.URL)
+	defer bob.Close()
+	carol := mustDial(t, srv.URL)
+	defer carol.Close()
+	authBoth(t, alice, bob)
+	authAs(t, carol, carolToken)
+
+	sendTyping(t, carol, chatID)
+
+	if err := alice.WaitNoFrame("typing", 200*time.Millisecond); err != nil {
+		t.Fatalf("alice should not receive: %v", err)
+	}
+	if err := bob.WaitNoFrame("typing", 200*time.Millisecond); err != nil {
+		t.Fatalf("bob should not receive: %v", err)
+	}
+	if err := carol.WaitNoFrame("error", 200*time.Millisecond); err != nil {
+		t.Fatalf("sender should not get error: %v", err)
+	}
+}
+
+// TestTypingUnknownChat — неизвестный чат: молча дроп, без ошибки.
+func TestTypingUnknownChat(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	authAs(t, alice, aliceToken)
+
+	sendTyping(t, alice, "dm:nope")
+
+	if err := alice.WaitNoFrame("error", 200*time.Millisecond); err != nil {
+		t.Fatalf("unknown chat should be silent: %v", err)
+	}
+}
+
+// TestTypingRateLimit — burst 2: третий кадр подряд отклоняется.
+func TestTypingRateLimit(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	authAs(t, alice, aliceToken)
+
+	for i := 0; i < 3; i++ {
+		sendTyping(t, alice, chatID)
+	}
+	e, err := alice.DecodeError()
+	if err != nil {
+		t.Fatalf("error: %v", err)
+	}
+	if e.Code != "rate_limited" {
+		t.Fatalf("code = %q, want rate_limited", e.Code)
+	}
+}
+
+// TestTypingDoesNotTouchLastSeen — typing не считается активностью:
+// last_seen, полученный при входе, не сдвигается.
+func TestTypingDoesNotTouchLastSeen(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	ok := authAs(t, alice, aliceToken)
+	var t1 int64
+	for _, p := range ok.Profiles {
+		if p.ClientID == aliceID {
+			t1 = p.LastSeen
+		}
+	}
+	if t1 == 0 {
+		t.Fatal("own profile with last_seen not found in auth_ok")
+	}
+
+	time.Sleep(20 * time.Millisecond)
+	sendTyping(t, alice, chatID)
+
+	bob := mustDial(t, srv.URL)
+	defer bob.Close()
+	okBob := authAs(t, bob, bobToken)
+	var t2 int64
+	found := false
+	for _, p := range okBob.Profiles {
+		if p.ClientID == aliceID {
+			t2, found = p.LastSeen, true
+		}
+	}
+	if !found {
+		t.Fatal("alice not found in bob's auth_ok profiles")
+	}
+	if t2 != t1 {
+		t.Fatalf("last_seen changed by typing: %d -> %d", t1, t2)
 	}
 }

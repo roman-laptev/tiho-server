@@ -11,6 +11,8 @@ type Config struct {
 	ReadPerSec, ReadBurst         float64
 	PresencePerSec, PresenceBurst float64
 	ReactionPerSec, ReactionBurst float64
+	// TypingPerSec — лимит кадров typing (1 кадр / 3 с, burst 2).
+	TypingPerSec, TypingBurst float64
 	// MediaPerMin — лимит загрузок медиа в минуту (из media.rate_per_min).
 	MediaPerMin, MediaBurst float64
 	// ProfilePerMin — лимит смены отображаемого имени в минуту.
@@ -109,6 +111,8 @@ func (l *Limiter) Allow(clientID, action string) bool {
 		rate, burst = l.cfg.PresencePerSec, l.cfg.PresenceBurst
 	case "reaction":
 		rate, burst = l.cfg.ReactionPerSec, l.cfg.ReactionBurst
+	case "typing":
+		rate, burst = l.cfg.TypingPerSec, l.cfg.TypingBurst
 	case "media_upload":
 		// rate_per_min переводим в «в секунду» для token bucket.
 		rate, burst = l.cfg.MediaPerMin/60.0, l.cfg.MediaBurst

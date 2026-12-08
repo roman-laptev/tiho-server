@@ -97,6 +97,15 @@ func Load() (*Config, error) {
 	if c.RateLimit.AvatarBurst <= 0 {
 		c.RateLimit.AvatarBurst = c.RateLimit.AvatarPerMin
 	}
+	// Лимит индикатора набора: 1 кадр / 3 с, burst 2 (PROTOCOL.md §4.12).
+	// Burst 2 — чтобы одинаковый шаг клиента и сервера не «съедал» кадр
+	// на границе из-за дребезга таймера/сети.
+	if c.RateLimit.TypingPerSec <= 0 {
+		c.RateLimit.TypingPerSec = 1.0 / 3.0
+	}
+	if c.RateLimit.TypingBurst <= 0 {
+		c.RateLimit.TypingBurst = 2
+	}
 	// Каталог аватарок по умолчанию — <media.root>/avatars.
 	if c.Media.AvatarsRoot == "" && c.Media.Root != "" {
 		c.Media.AvatarsRoot = filepath.Join(c.Media.Root, "avatars")
