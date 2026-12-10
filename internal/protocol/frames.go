@@ -25,12 +25,18 @@ type ForwardedFrom struct {
 }
 
 type MsgFrame struct {
-	Type          string          `json:"type"`
-	ChatID        string          `json:"chat_id"`
-	ClientMsgID   string          `json:"client_msg_id"`
-	Enc           string          `json:"enc"`
-	Payload       string          `json:"payload"`
-	ClientTS      int64           `json:"client_ts"`
+	Type        string `json:"type"`
+	ChatID      string `json:"chat_id"`
+	ClientMsgID string `json:"client_msg_id"`
+	Enc         string `json:"enc"`
+	Payload     string `json:"payload"`
+	ClientTS    int64  `json:"client_ts"`
+	// To — адресная доставка: доставить (и поставить в очередь) только этому
+	// участнику чата. Нужен для SKDM (enc="skdm"): это персональный
+	// шифротекст для конкретного получателя, широковещательная рассылка
+	// заставила бы остальных участников получать нерасшифровываемые кадры.
+	// Пустое значение — обычная доставка всем участникам чата.
+	To            *string         `json:"to,omitempty"`
 	ReplyTo       *ReplyTo        `json:"reply_to,omitempty"`
 	ForwardedFrom *ForwardedFrom  `json:"forwarded_from,omitempty"`
 	Media         json.RawMessage `json:"media,omitempty"`
@@ -243,15 +249,17 @@ type Recipient struct {
 }
 
 type MsgOutFrame struct {
-	Type          string          `json:"type"`
-	ChatID        string          `json:"chat_id"`
-	Seq           int64           `json:"seq"`
-	From          string          `json:"from"`
-	ClientMsgID   string          `json:"client_msg_id"`
-	Enc           string          `json:"enc"`
-	Payload       string          `json:"payload"`
-	ClientTS      int64           `json:"client_ts"`
-	ServerTS      int64           `json:"server_ts"`
+	Type        string `json:"type"`
+	ChatID      string `json:"chat_id"`
+	Seq         int64  `json:"seq"`
+	From        string `json:"from"`
+	ClientMsgID string `json:"client_msg_id"`
+	Enc         string `json:"enc"`
+	Payload     string `json:"payload"`
+	ClientTS    int64  `json:"client_ts"`
+	ServerTS    int64  `json:"server_ts"`
+	// To — кадр адресован только этому участнику (см. MsgFrame.To).
+	To            *string         `json:"to,omitempty"`
 	ReplyTo       *ReplyTo        `json:"reply_to,omitempty"`
 	ForwardedFrom *ForwardedFrom  `json:"forwarded_from,omitempty"`
 	Media         json.RawMessage `json:"media,omitempty"`

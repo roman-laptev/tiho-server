@@ -468,6 +468,81 @@ func TestGroupDelivery(t *testing.T) {
 	}
 }
 
+// TestTargetedMsgDelivery проверяет адресную доставку (поле `to`): SKDM —
+// персональный шифротекст, поэтому кадр должен получить только адресат.
+// Остальные участники группы не должны получать нерасшифровываемый кадр,
+// а `to` не из чата (или сам отправитель) — отклоняться как bad_request.
+func TestTargetedMsgDelivery(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	bob := mustDial(t, srv.URL)
+	defer bob.Close()
+	deepseek := mustDial(t, srv.URL)
+	defer deepseek.Close()
+
+	authBoth(t, alice, bob)
+	if err := deepseek.Auth(deepseekToken); err != nil {
+		t.Fatalf("deepseek auth: %v", err)
+	}
+	if _, err := deepseek.DecodeAuthOK(); err != nil {
+		t.Fatalf("deepseek auth_ok: %v", err)
+	}
+
+	const groupID = "grp:team"
+	const cmid = "33333333-3333-3333-3333-333333333333"
+	if err := alice.SendMsgTo(groupID, cmid, "skdm-for-bob", "skdm", bobID); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+
+	result, err := alice.DecodeMsgResult()
+	if err != nil {
+		t.Fatalf("msg_result: %v", err)
+	}
+	// Адресный кадр: в статусах только адресат.
+	if len(result.Recipients) != 1 || result.Recipients[0].ClientID != bobID {
+		t.Fatalf("recipients = %+v (want only bob)", result.Recipients)
+	}
+
+	msg, err := bob.DecodeMsg()
+	if err != nil {
+		t.Fatalf("bob msg: %v", err)
+	}
+	if msg.Payload != "skdm-for-bob" || msg.Enc != "skdm" {
+		t.Fatalf("bob msg = %+v", msg)
+	}
+	if msg.To == nil || *msg.To != bobID {
+		t.Fatalf("bob msg.to = %v (want %q)", msg.To, bobID)
+	}
+
+	// Третий участник группы адресный кадр получать не должен.
+	if err := deepseek.WaitNoFrame("msg", 300*time.Millisecond); err != nil {
+		t.Fatalf("deepseek should not receive targeted msg: %v", err)
+	}
+
+	// Адресат не из чата — bad_request.
+	const badTarget = "44444444-4444-4444-4444-444444444444"
+	if err := alice.SendMsgTo(groupID, badTarget, "x", "skdm", carolID); err != nil {
+		t.Fatalf("send bad target: %v", err)
+	}
+	errFrame, err := alice.DecodeError()
+	if err != nil {
+		t.Fatalf("error frame: %v", err)
+	}
+	if errFrame.Code != protocol.ErrBadRequest {
+		t.Fatalf("code = %q (want %q)", errFrame.Code, protocol.ErrBadRequest)
+	}
+
+	// Адресат = отправитель — тоже bad_request (себе слать незачем).
+	const selfTarget = "55555555-5555-5555-5555-555555555555"
+	if err := alice.SendMsgTo(groupID, selfTarget, "x", "skdm", aliceID); err != nil {
+		t.Fatalf("send self target: %v", err)
+	}
+	if _, err := alice.DecodeError(); err != nil {
+		t.Fatalf("error frame for self target: %v", err)
+	}
+}
+
 func TestAckRelay(t *testing.T) {
 	srv, _ := testServer(t)
 

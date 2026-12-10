@@ -95,6 +95,21 @@ func (c *Client) SendMsg(chatID, clientMsgID, payload string) error {
 	})
 }
 
+// SendMsgTo отправляет адресный msg-кадр: сервер доставит его (и поставит
+// в персональную очередь, если получатель офлайн) только участнику `to`.
+// Используется для SKDM — он зашифрован 1:1 под конкретного получателя.
+func (c *Client) SendMsgTo(chatID, clientMsgID, payload, enc, to string) error {
+	return c.SendRaw(protocol.MsgFrame{
+		Type:        "msg",
+		ChatID:      chatID,
+		ClientMsgID: clientMsgID,
+		Enc:         enc,
+		Payload:     payload,
+		ClientTS:    time.Now().UnixMilli(),
+		To:          &to,
+	})
+}
+
 // SendAck отправляет ack-кадр.
 func (c *Client) SendAck(chatID string, seq int64) error {
 	return c.SendRaw(protocol.AckFrame{

@@ -247,6 +247,21 @@ func (h *Hub) OnMsg(c Conn, f *protocol.MsgFrame) {
 		return
 	}
 
+	// Адресная доставка (`to`): кадр предназначен одному участнику чата.
+	// Используется для SKDM — он зашифрован 1:1 под конкретного получателя,
+	// поэтому широковещательная рассылка бессмысленна: остальные не смогут
+	// его расшифровать и начнут запрашивать ключи (шум + лишние буферы).
+	target := ""
+	if f.To != nil {
+		target = *f.To
+	}
+	if target != "" {
+		if target == from || !h.deps.Chats.IsMember(f.ChatID, target) {
+			h.sendError(c, protocol.ErrBadRequest, &protocol.Ref{ChatID: f.ChatID, ClientMsgID: f.ClientMsgID})
+			return
+		}
+	}
+
 	if h.deps.Buffer.Available() {
 		if sr, found := h.deps.Buffer.Seen(c.Context(), from, f.ClientMsgID); found {
 			// Дедуп: отдаём ровно тот же msg_result, что и в первый раз
@@ -259,6 +274,16 @@ func (h *Hub) OnMsg(c Conn, f *protocol.MsgFrame) {
 				if err := json.Unmarshal(sr.Recipients, &saved); err == nil {
 					recipients = saved
 				}
+			}
+			// Адресный кадр (SKDM): в ответе только адресат.
+			if target != "" {
+				only := recipients[:0]
+				for _, r := range recipients {
+					if r.ClientID == target {
+						only = append(only, r)
+					}
+				}
+				recipients = only
 			}
 			h.sendToConn(c, protocol.MsgResultFrame{
 				Type:        "msg_result",
@@ -284,6 +309,7 @@ func (h *Hub) OnMsg(c Conn, f *protocol.MsgFrame) {
 		Payload:       f.Payload,
 		ClientTS:      f.ClientTS,
 		ServerTS:      now,
+		To:            f.To,
 		ReplyTo:       f.ReplyTo,
 		ForwardedFrom: f.ForwardedFrom,
 		Media:         f.Media,
@@ -317,6 +343,11 @@ func (h *Hub) OnMsg(c Conn, f *protocol.MsgFrame) {
 	recipients := make([]protocol.Recipient, 0, len(chat.Members)-1)
 	for _, r := range chat.Members {
 		if r == from {
+			continue
+		}
+		// Адресный кадр (SKDM) — только получателю: ни в буфер, ни в сокет
+		// остальным участникам он не попадает.
+		if target != "" && r != target {
 			continue
 		}
 		status := "queued"

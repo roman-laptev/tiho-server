@@ -169,6 +169,76 @@ func TestOfflineBuffer(t *testing.T) {
 	}
 }
 
+// TestOfflineSkdmQueued — SKDM (адресный кадр `to`) не теряется для
+// офлайн-участника: сервер ставит его в персональную очередь и отдаёт при
+// подключении. Это ключевой сценарий «Чарли заходит позже и читает историю»:
+// ключ доставляется как обычное сообщение, а ack убирает его из очереди.
+func TestOfflineSkdmQueued(t *testing.T) {
+	srv, _, bobID, chat := redisTestServer(t)
+
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	if err := alice.Auth("alice-secret"); err != nil {
+		t.Fatalf("alice auth: %v", err)
+	}
+	if _, err := alice.DecodeAuthOK(); err != nil {
+		t.Fatalf("alice auth_ok: %v", err)
+	}
+
+	const cmid = "skdm-offline-1"
+	if err := alice.SendMsgTo(chat, cmid, "skdm-payload", "skdm", bobID); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	result, err := alice.DecodeMsgResult()
+	if err != nil {
+		t.Fatalf("msg_result: %v", err)
+	}
+	if len(result.Recipients) != 1 ||
+		result.Recipients[0].ClientID != bobID ||
+		result.Recipients[0].Status != "queued" {
+		t.Fatalf("recipients = %+v (want queued to %s)", result.Recipients, bobID)
+	}
+
+	bob := mustDial(t, srv.URL)
+	if err := bob.Auth("bob-secret"); err != nil {
+		t.Fatalf("bob auth: %v", err)
+	}
+	if _, err := bob.DecodeAuthOK(); err != nil {
+		t.Fatalf("bob auth_ok: %v", err)
+	}
+	msg, err := bob.DecodeMsg()
+	if err != nil {
+		t.Fatalf("bob msg from buffer: %v", err)
+	}
+	if msg.Enc != "skdm" || msg.Payload != "skdm-payload" {
+		t.Fatalf("skdm frame = %+v", msg)
+	}
+	if msg.To == nil || *msg.To != bobID {
+		t.Fatalf("msg.to = %v (want %q)", msg.To, bobID)
+	}
+	if msg.Seq != result.Seq {
+		t.Fatalf("seq = %d, want %d", msg.Seq, result.Seq)
+	}
+
+	// ack удаляет SKDM из очереди: повторный вход кадр уже не получает.
+	if err := bob.SendAck(chat, msg.Seq); err != nil {
+		t.Fatalf("ack: %v", err)
+	}
+	bob.Close()
+
+	bob2 := mustDial(t, srv.URL)
+	defer bob2.Close()
+	if err := bob2.Auth("bob-secret"); err != nil {
+		t.Fatalf("bob2 auth: %v", err)
+	}
+	if _, err := bob2.DecodeAuthOK(); err != nil {
+		t.Fatalf("bob2 auth_ok: %v", err)
+	}
+	if err := bob2.WaitNoFrame("msg", 300*time.Millisecond); err != nil {
+		t.Fatalf("SKDM should be removed from queue after ack: %v", err)
+	}
+}
+
 func TestSeenDedup(t *testing.T) {
 	srv, _, _, _ := redisTestServer(t)
 
