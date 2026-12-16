@@ -23,3 +23,6 @@ Thumbs.db
 .vscode/
 .idea/
 *.swp
+
+# release-артефакты (собираются скриптом, в git не коммитим)
+dist/
