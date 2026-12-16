@@ -99,7 +99,7 @@ REDIS_ADDR="${TIHO_REDIS_ADDR:-127.0.0.1:6379}"
 # ---------- поиск или скачивание бинарника ----------
 
 TMP_DIR=""
-cleanup() { [[ -n "$TMP_DIR" ]] && rm -rf "$TMP_DIR"; }
+cleanup() { if [[ -n "$TMP_DIR" ]]; then rm -rf "$TMP_DIR"; fi; }
 trap cleanup EXIT
 
 find_binary() {
