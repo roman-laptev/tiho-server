@@ -110,6 +110,15 @@ func (c *Client) SendMsgTo(chatID, clientMsgID, payload, enc, to string) error {
 	})
 }
 
+// SendPresenceSet отправляет presence_set: active=false — приложение ушло
+// в фон, active=true — вернулось на передний план.
+func (c *Client) SendPresenceSet(active bool) error {
+	return c.SendRaw(protocol.PresenceSetFrame{
+		Type:   "presence_set",
+		Active: active,
+	})
+}
+
 // SendAck отправляет ack-кадр.
 func (c *Client) SendAck(chatID string, seq int64) error {
 	return c.SendRaw(protocol.AckFrame{

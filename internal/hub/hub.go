@@ -57,9 +57,15 @@ type Hub struct {
 	deps  Deps
 	mu    sync.RWMutex
 	conns map[string]Conn
+	// active — приложение пользователя на переднем плане (presence_set).
+	// Для собеседников «online» = соединение есть && active. По умолчанию
+	// true (клиенты без presence_set — десктоп, боты — считаются активными).
+	// Запись есть только у подключённых клиентов.
+	active map[string]bool
 	// lastSeen — время последней активности пользователя (мс, Unix epoch).
-	// Обновляется при входе, выходе и на каждый pong. Хранится только в
-	// памяти: после рестарта сервера все «не в сети» — это честный статус.
+	// Обновляется при входе, выходе активного клиента, уходе в фон и на
+	// каждый pong активного клиента. Хранится только в памяти: после
+	// рестарта сервера все «не в сети» — это честный статус.
 	lastSeen map[string]int64
 }
 
@@ -70,17 +76,22 @@ func New(d Deps) *Hub {
 	return &Hub{
 		deps:     d,
 		conns:    map[string]Conn{},
+		active:   map[string]bool{},
 		lastSeen: map[string]int64{},
 	}
 }
 
 // Touch обновляет время последней активности пользователя (вызывается на pong).
+// Фоновый (не активный) клиент активность не обновляет: его last_seen
+// зафиксирован в момент ухода в фон (presence_set active=false).
 func (h *Hub) Touch(clientID string) {
 	if clientID == "" {
 		return
 	}
 	h.mu.Lock()
-	h.lastSeen[clientID] = time.Now().UnixMilli()
+	if h.active[clientID] {
+		h.lastSeen[clientID] = time.Now().UnixMilli()
+	}
 	h.mu.Unlock()
 }
 
@@ -112,6 +123,9 @@ func (h *Hub) Auth(c Conn, f *protocol.AuthFrame) (string, bool, string) {
 	h.mu.Lock()
 	old, exists := h.conns[clientID]
 	h.conns[clientID] = c
+	// Новое подключение по умолчанию считается передним планом: клиенты,
+	// не присылающие presence_set, видны как online (обратная совместимость).
+	h.active[clientID] = true
 	// Вход — тоже активность: last_seen = сейчас.
 	h.lastSeen[clientID] = now
 	h.mu.Unlock()
@@ -621,7 +635,8 @@ func (h *Hub) OnReaction(c Conn, f *protocol.ReactionFrame) {
 
 func (h *Hub) OnPresenceQuery(c Conn, f *protocol.PresenceQueryFrame) {
 	h.mu.RLock()
-	_, online := h.conns[f.ClientID]
+	_, connected := h.conns[f.ClientID]
+	online := connected && h.active[f.ClientID]
 	lastSeen := h.lastSeen[f.ClientID]
 	h.mu.RUnlock()
 	h.sendToConn(c, protocol.PresenceFrame{
@@ -631,6 +646,39 @@ func (h *Hub) OnPresenceQuery(c Conn, f *protocol.PresenceQueryFrame) {
 		TS:       time.Now().UnixMilli(),
 		LastSeen: lastSeen,
 	})
+}
+
+// OnPresenceSet — клиент сменил активность приложения (передний план/фон).
+// Меняет только presence для собеседников; доставка сообщений по-прежнему
+// идёт по живому соединению (фоновый FGS-клиент получает msg как обычно).
+// Повтор того же значения — no-op без рассылки. Кадр от вытесненного
+// (устаревшего) соединения игнорируется, чтобы не сбить состояние нового.
+func (h *Hub) OnPresenceSet(c Conn, f *protocol.PresenceSetFrame) {
+	id := c.ClientID()
+	if id == "" {
+		return
+	}
+	now := time.Now().UnixMilli()
+
+	h.mu.Lock()
+	cur, ok := h.conns[id]
+	if !ok || cur != c {
+		h.mu.Unlock()
+		return
+	}
+	prev := h.active[id]
+	if prev == f.Active {
+		h.mu.Unlock()
+		return
+	}
+	h.active[id] = f.Active
+	if !f.Active {
+		// Уход в фон — фиксируем время последней активности.
+		h.lastSeen[id] = now
+	}
+	h.mu.Unlock()
+
+	h.broadcastPresence(id, f.Active, now)
 }
 
 // OnTyping пересылает индикатор набора остальным участникам чата
@@ -870,19 +918,23 @@ func (h *Hub) profilesFor(clientID string) []protocol.ProfileInfo {
 }
 
 func (h *Hub) OnDisconnect(c Conn, clientID string) {
+	now := time.Now().UnixMilli()
 	h.mu.Lock()
 	cur, ok := h.conns[clientID]
+	wasActive := h.active[clientID]
 	if ok && cur == c {
 		delete(h.conns, clientID)
+		delete(h.active, clientID)
+		// Выход активного клиента — тоже активность: фиксируем время
+		// последнего онлайна. Фоновый (FGS) дисконнект last_seen не
+		// двигает: он уже зафиксирован при presence_set active=false.
+		if wasActive {
+			h.lastSeen[clientID] = now
+		}
 	}
 	h.mu.Unlock()
 	if ok && cur == c {
 		h.deps.Logger.Event(clientID, "disconnected")
-		now := time.Now().UnixMilli()
-		// Выход — тоже активность: фиксируем время последнего онлайна.
-		h.mu.Lock()
-		h.lastSeen[clientID] = now
-		h.mu.Unlock()
 		h.broadcastPresence(clientID, false, now)
 	}
 }
@@ -951,7 +1003,8 @@ func (h *Hub) presenceSnapshot(members []string) map[string]bool {
 	defer h.mu.RUnlock()
 	out := map[string]bool{}
 	for _, m := range members {
-		_, out[m] = h.conns[m]
+		_, connected := h.conns[m]
+		out[m] = connected && h.active[m]
 	}
 	return out
 }

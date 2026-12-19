@@ -93,6 +93,15 @@ type PresenceQueryFrame struct {
 	ClientID string `json:"client_id"`
 }
 
+// PresenceSetFrame — клиент сообщает, что приложение на переднем плане
+// (active=true) или ушло в фон (active=false). В фоне соединение может
+// оставаться живым (Foreground Service на Android), но для собеседников
+// пользователь считается «не в сети» (PROTOCOL.md §3.3).
+type PresenceSetFrame struct {
+	Type   string `json:"type"`
+	Active bool   `json:"active"`
+}
+
 // TypingFrame — клиент сообщает, что печатает в чате (PROTOCOL.md §4.12).
 // Кадр эфемерный: сервер его не буферизует и не хранит.
 type TypingFrame struct {

@@ -379,6 +379,139 @@ func TestPresenceLastSeen(t *testing.T) {
 	}
 }
 
+// waitPresence ждёт у клиента presence-кадр про clientID с нужным online.
+func waitPresence(t *testing.T, c *testclient.Client, clientID string, online bool) *protocol.PresenceFrame {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		p, err := c.DecodePresence()
+		if err != nil {
+			t.Fatalf("wait presence %s online=%v: %v", clientID, online, err)
+		}
+		if p.ClientID == clientID && p.Online == online {
+			return p
+		}
+	}
+	t.Fatalf("presence %s online=%v not received", clientID, online)
+	return nil
+}
+
+// TestPresenceSetBackground проверяет разделение «соединение есть» и
+// «пользователь активен»: presence_set active=false скрывает пользователя
+// из presence, но сообщения ему продолжают доставляться по живому сокету.
+func TestPresenceSetBackground(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	bob := mustDial(t, srv.URL)
+	defer bob.Close()
+	authBoth(t, alice, bob)
+	waitPresence(t, alice, bobID, true)
+
+	// Bob уходит в фон (на Android соединение держит Foreground Service).
+	if err := bob.SendPresenceSet(false); err != nil {
+		t.Fatalf("presence_set(false): %v", err)
+	}
+	off := waitPresence(t, alice, bobID, false)
+	if off.LastSeen <= 0 {
+		t.Fatalf("presence_set(false): last_seen = %d, want > 0", off.LastSeen)
+	}
+
+	// Повтор того же значения — no-op без рассылки.
+	if err := bob.SendPresenceSet(false); err != nil {
+		t.Fatalf("presence_set repeat: %v", err)
+	}
+	if err := alice.WaitNoFrame("presence", 150*time.Millisecond); err != nil {
+		t.Fatalf("repeat presence_set broadcast: %v", err)
+	}
+
+	// Сообщение фоновому bob всё равно доставляется (сокет жив).
+	const cmid = "22222222-2222-2222-2222-222222222222"
+	if err := alice.SendMsg(chatID, cmid, "hello background"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	result, err := alice.DecodeMsgResult()
+	if err != nil {
+		t.Fatalf("msg_result: %v", err)
+	}
+	if len(result.Recipients) != 1 || result.Recipients[0].Status != "delivered" {
+		t.Fatalf("recipients = %+v, want delivered in background", result.Recipients)
+	}
+	msg, err := bob.DecodeMsg()
+	if err != nil {
+		t.Fatalf("bob msg: %v", err)
+	}
+	if msg.Payload != "hello background" {
+		t.Fatalf("payload = %q", msg.Payload)
+	}
+
+	// Возврат на передний план — снова online.
+	if err := bob.SendPresenceSet(true); err != nil {
+		t.Fatalf("presence_set(true): %v", err)
+	}
+	waitPresence(t, alice, bobID, true)
+
+	// presence_query тоже учитывает active.
+	if err := bob.SendPresenceSet(false); err != nil {
+		t.Fatalf("presence_set(false) #2: %v", err)
+	}
+	waitPresence(t, alice, bobID, false)
+	if err := alice.SendRaw(map[string]any{
+		"type":      "presence_query",
+		"client_id": bobID,
+	}); err != nil {
+		t.Fatalf("presence_query: %v", err)
+	}
+	q := waitPresence(t, alice, bobID, false)
+	if q.LastSeen <= 0 {
+		t.Fatalf("presence_query in background: last_seen = %d, want > 0", q.LastSeen)
+	}
+}
+
+// TestBackgroundPongKeepsLastSeen проверяет, что pong фонового клиента не
+// обновляет last_seen, а дисконнект фонового клиента не сдвигает его.
+func TestBackgroundPongKeepsLastSeen(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustDial(t, srv.URL)
+	defer alice.Close()
+	bob := mustDial(t, srv.URL)
+	defer bob.Close()
+	authBoth(t, alice, bob)
+	waitPresence(t, alice, bobID, true)
+
+	if err := bob.SendPresenceSet(false); err != nil {
+		t.Fatalf("presence_set(false): %v", err)
+	}
+	off := waitPresence(t, alice, bobID, false)
+
+	// Pong в фоне: last_seen остаётся временем ухода в фон.
+	time.Sleep(20 * time.Millisecond)
+	if err := bob.SendRaw(map[string]any{
+		"type": "pong",
+		"ts":   time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatalf("pong: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if err := alice.SendRaw(map[string]any{
+		"type":      "presence_query",
+		"client_id": bobID,
+	}); err != nil {
+		t.Fatalf("presence_query: %v", err)
+	}
+	q := waitPresence(t, alice, bobID, false)
+	if q.LastSeen != off.LastSeen {
+		t.Fatalf("pong in background moved last_seen: %d -> %d", off.LastSeen, q.LastSeen)
+	}
+
+	// Дисконнект фонового клиента не двигает last_seen.
+	bob.Close()
+	off2 := waitPresence(t, alice, bobID, false)
+	if off2.LastSeen != off.LastSeen {
+		t.Fatalf("background disconnect moved last_seen: %d -> %d", off.LastSeen, off2.LastSeen)
+	}
+}
+
 func TestOnlineDelivery(t *testing.T) {
 	srv, _ := testServer(t)
 	alice := mustDial(t, srv.URL)

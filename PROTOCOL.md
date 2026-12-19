@@ -95,15 +95,17 @@ reason: invalid_token, proto_version_unsupported. После auth_err — зак
 
 ## 3. Presence
 
-Производная от активных сокетов. Хранилища нет (map в памяти).
+Производная от активных сокетов и активности приложения (`presence_set`, §3.3). Хранилища нет (map в памяти).
+
+`online` для собеседников = соединение установлено **и** приложение пользователя на переднем плане (`active=true`).
 
 ### 3.1. Broadcast при смене статуса (сервер → все аутентифицированные, у кого есть общий чат)
 
 {"type":"presence","client_id":"bob","online":false,"ts":1698765432100,"last_seen":1698765432100}
 
-- online:true — при успешном auth_ok; online:false — при закрытии сокета.
+- online:true — при успешном auth_ok и при `presence_set active=true`; online:false — при закрытии сокета или `presence_set active=false`.
 - `ts` — момент события; `last_seen` — время последней активности пользователя (мс, Unix epoch), 0 — неизвестно.
-- `last_seen` обновляется при входе, выходе и на каждый `pong` (раз в 30 сек). Хранится только в памяти сервера: после рестарта все «не в сети».
+- `last_seen` обновляется при входе, выходе активного клиента, уходе в фон (`presence_set active=false`) и на каждый `pong` (раз в 30 сек) только активного клиента. Хранится только в памяти сервера: после рестарта все «не в сети».
 - Best effort: статус может устареть между событиями.
 
 ### 3.2. Запрос статуса по требованию
@@ -115,6 +117,19 @@ reason: invalid_token, proto_version_unsupported. После auth_err — зак
 {"type":"presence","client_id":"bob","online":true,"ts":1698765432100,"last_seen":1698765432100}
 
 - `last_seen` в ответе — время последней активности из памяти сервера (может быть старым, если пользователь давно оффлайн). Клиент использует его для строки «был(а) X назад».
+
+### 3.3. Активность приложения: передний план / фон
+
+// клиент → сервер
+{"type":"presence_set","active":false}
+
+- После `auth_ok` клиент считается активным (`active=true`) — клиенты, не присылающие `presence_set` (десктоп, боты), работают как раньше.
+- `active=false` — приложение ушло в фон (на Android соединение при этом может держать Foreground Service). Собеседники получают `presence online:false`, `last_seen` фиксируется на момент ухода в фон. Доставка `msg` этому клиенту продолжается как обычно — по живому сокету.
+- `active=true` — возврат на передний план: собеседники получают `presence online:true`.
+- Повтор того же значения — no-op, рассылки нет.
+- `last_seen` не обновляется на `pong` фонового клиента и не сдвигается при его дисконнекте (остаётся время ухода в фон).
+- `auth_ok.chats[].presence` и ответ `presence_query` учитывают `active`.
+- Rate limit: общий с `presence_query` (2/сек, burst 5).
 
 ## 4. Сообщения
 
@@ -737,7 +752,7 @@ ref — опциональный объект с идентификаторам�
 
 ## 10. Сводка кадров
 
-Клиент → сервер: auth, msg, msg_cancel, ack, read, reaction, presence_query, profile_update, group_update, key_request, typing, pong
+Клиент → сервер: auth, msg, msg_cancel, ack, read, reaction, presence_query, presence_set, profile_update, group_update, key_request, typing, pong
 Сервер → клиент: auth_ok / auth_err, presence, msg, msg_result, msg_cancel_result, ack, read, read_result, reaction, profile, profile_update_result, group, group_update_result, key_request, typing, ping, error
 
 ## 11. Edge cases
@@ -813,7 +828,7 @@ Post-auth (по client_id):
 | ack | 20 / сек | 50 | Лишние ack игнорируются (не закрываем — идемпотентны, нужны для буфера) |
 | read | 5 / сек | 10 | error rate_limited |
 | reaction | 2 / сек | 4 | error rate_limited |
-| presence_query | 2 / сек | 5 | error rate_limited |
+| presence_query, presence_set | 2 / сек | 5 | error rate_limited |
 | profile_update | 5 / мин | 5 | error rate_limited |
 | group_update | 5 / мин | 5 | error rate_limited |
 | media_upload (POST /media) | 8 / мин | 8 | HTTP 429 |

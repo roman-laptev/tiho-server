@@ -262,6 +262,19 @@ func (c *Conn) ReadLoop() {
 				continue
 			}
 			c.hub.OnPresenceQuery(c, &f)
+		case "presence_set":
+			var f protocol.PresenceSetFrame
+			if err := json.Unmarshal(data, &f); err != nil {
+				c.sendError(protocol.ErrBadRequest, nil, 0)
+				continue
+			}
+			// Тот же лимит, что у presence_query: смена активности редкая,
+			// лимит защищает от спама рассылкой presence.
+			if !c.hub.RateLimit().Allow(from, "presence_query") {
+				c.sendError(protocol.ErrRateLimited, nil, 0)
+				continue
+			}
+			c.hub.OnPresenceSet(c, &f)
 		case "typing":
 			var f protocol.TypingFrame
 			if err := json.Unmarshal(data, &f); err != nil {
