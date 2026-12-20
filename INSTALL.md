@@ -15,18 +15,18 @@
 
 ## Быстрая установка
 
-    curl -fLO https://github.com/roman-laptev/tiho-server/releases/download/v1.0.0/install.sh
+    curl -fLO https://github.com/roman-laptev/tiho-server/releases/download/v1.1.0/install.sh
     chmod +x install.sh
     sudo ./install.sh
 
-Скрипт сам скачает бинарник `tiho-server_1.0.0_linux_amd64` из релиза.
+Скрипт сам скачает бинарник `tiho-server_1.1.0_linux_amd64` из релиза.
 Если бинарник лежит рядом со скриптом (`tiho-server` или
-`tiho-server_1.0.0_linux_amd64`), возьмётся он, без скачивания.
+`tiho-server_1.1.0_linux_amd64`), возьмётся он, без скачивания.
 
 Проверить целостность скачанных файлов (по желанию):
 
-    for f in install.sh tiho-server_1.0.0_linux_amd64 SHA256SUMS; do
-      curl -fLO "https://github.com/roman-laptev/tiho-server/releases/download/v1.0.0/$f"
+    for f in install.sh tiho-server_1.1.0_linux_amd64 SHA256SUMS; do
+      curl -fLO "https://github.com/roman-laptev/tiho-server/releases/download/v1.1.0/$f"
     done
     sha256sum -c SHA256SUMS
 

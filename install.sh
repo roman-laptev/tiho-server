@@ -25,7 +25,7 @@
 
 set -euo pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 REPO="roman-laptev/tiho-server"
 ASSET="tiho-server_${VERSION}_linux_amd64"
 UNIT_NAME="tiho-server"

@@ -12,8 +12,8 @@ WebSocket-relay для мессенджера с 1:1-чатами и групп�
 
 ## Релизы
 
-Последний релиз: [v1.0.0](https://github.com/roman-laptev/tiho-server/releases/latest)
-— бинарник `tiho-server_1.0.0_linux_amd64`, `install.sh`, SHA256-суммы.
+Последний релиз: [v1.1.0](https://github.com/roman-laptev/tiho-server/releases/latest)
+— бинарник `tiho-server_1.1.0_linux_amd64`, `install.sh`, SHA256-суммы.
 
 Установка на сервер (Linux amd64, Go не нужен):
 
