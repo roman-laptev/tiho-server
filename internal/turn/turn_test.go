@@ -218,6 +218,54 @@ func TestStartAllocate(t *testing.T) {
 	}
 }
 
+// TestBuildICEURLs — авто-сборка URL из public_ip и порта листенера;
+// явные urls из конфига имеют приоритет, пустые строки отбрасываются.
+func TestBuildICEURLs(t *testing.T) {
+	ip := net.ParseIP("203.0.113.7")
+	got := buildICEURLs(nil, ip, "0.0.0.0:3478")
+	want := []string{
+		"stun:203.0.113.7:3478",
+		"turn:203.0.113.7:3478?transport=udp",
+	}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("auto ICEURLs = %v, want %v", got, want)
+	}
+	got = buildICEURLs(
+		[]string{" ", "turn:turn.example.com:3478?transport=udp"}, ip, "0.0.0.0:3478")
+	if len(got) != 1 || got[0] != "turn:turn.example.com:3478?transport=udp" {
+		t.Fatalf("explicit ICEURLs = %v", got)
+	}
+}
+
+// TestStartICEURLs — запущенный сервер отдаёт URL с фактическим портом
+// листенера (порт :0 заменяется реальным).
+func TestStartICEURLs(t *testing.T) {
+	users := testUsers(t)
+	srv, err := Start(config.TurnConfig{
+		ListenAddr:     "127.0.0.1:0",
+		PublicIP:       "127.0.0.1",
+		RelayPortRange: "49152-65535",
+		Realm:          "tiho.local",
+	}, users)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	urls := srv.ICEURLs()
+	if len(urls) != 2 {
+		t.Fatalf("ICEURLs = %v, want 2 URL", urls)
+	}
+	_, port, err := net.SplitHostPort(srv.Addr())
+	if err != nil {
+		t.Fatalf("addr %q: %v", srv.Addr(), err)
+	}
+	if urls[0] != "stun:127.0.0.1:"+port ||
+		urls[1] != "turn:127.0.0.1:"+port+"?transport=udp" {
+		t.Fatalf("ICEURLs = %v (port %s)", urls, port)
+	}
+}
+
 func TestStartBadConfig(t *testing.T) {
 	users := testUsers(t)
 	cases := []struct {

@@ -52,6 +52,8 @@ type testServerOpts struct {
 	readStore readstore.ReadStore
 	// callTimeout — таймаут ringing для тестов звонков (0 — дефолт 30 с).
 	callTimeout time.Duration
+	// iceServers — URL ICE-серверов для auth_ok.ice_servers.
+	iceServers []string
 }
 
 // testServerWithReadStore — как testServer, но с заданным ReadStore
@@ -135,6 +137,7 @@ func testServerWithOptions(t *testing.T, o testServerOpts) (*httptest.Server, *h
 		Logger:          logger.New(false),
 		Profiles:        profiles,
 		CallRingTimeout: o.callTimeout,
+		IceServers:      o.iceServers,
 	})
 
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}

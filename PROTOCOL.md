@@ -75,12 +75,17 @@
   ],
   "read_hwm":[
     {"chat_id":"dm:alice:bob","reader":"bob","up_to":40,"read_ts":1698765400000}
+  ],
+  "ice_servers":[
+    "stun:turn.example.com:3478",
+    "turn:turn.example.com:3478?transport=udp"
   ]
 }
 
 - chats — статический список чатов клиента из chats.json, с текущим last_seq и presence участников на момент входа.
 - read_hwm — снимок статусов прочтения для сообщений данного клиента (reader — другой участник, chat_id — общий). Клиент применяет ✓✓ к своим сообщениям с seq ≤ up_to, только к ack-нутым (см. §6.3).
 - read_hwm может быть пустым/частичным после рестарта Redis — норма.
+- ice_servers — URL ICE-серверов (STUN/TURN) для голосовых звонков 1-на-1 (§4.13), без credentials. `username` (= `client_id`) и `credential` (= токен клиента) клиент подставляет сам. Пусто/отсутствует — TURN недоступен (звонки только P2P; клиент может применить фолбэк `stun/turn:<host сервера>:3478`). Сервер отдаёт URL из `turn.urls`, а при пустом значении — вычисляет по `public_ip` и порту `listen_addr`.
 
 ### 2.3. Сервер → клиент, ошибка
 

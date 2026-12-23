@@ -188,6 +188,12 @@ type AuthOKFrame struct {
 	Chats        []ChatView    `json:"chats"`
 	ReadHWM      []ReadHWM     `json:"read_hwm"`
 	Profiles     []ProfileInfo `json:"profiles"`
+	// IceServers — URL ICE-серверов (STUN/TURN) для голосовых звонков:
+	// ["stun:host:3478", "turn:host:3478?transport=udp"]. Без credentials:
+	// username=client_id и credential=token клиент подставляет сам.
+	// Пусто/отсутствует — TURN недоступен (звонки только P2P, либо клиент
+	// использует фолбэк host:3478).
+	IceServers []string `json:"ice_servers,omitempty"`
 }
 
 // ProfileInfo — профиль участника чатов клиента (в auth_ok.profiles).

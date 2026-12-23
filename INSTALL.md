@@ -120,7 +120,9 @@
   автоопределение; за NAT укажите внешний IP), `relay_port_range`
   (`49152-65535`), `realm` (`tiho.local`), `allow_private_peers` (по умолчанию
   `false` — relay к внутренним сетям запрещён; `true` — только для локальных
-  тестов);
+  тестов), `urls` (список URL ICE-серверов для `auth_ok.ice_servers`;
+  пусто — авто из `public_ip` и порта `listen_addr`: `stun:IP:3478` и
+  `turn:IP:3478?transport=udp`);
 - `media` — `root` (blob'ы), `avatars_root`, `ttl_hours`, `max_file_size_mb`,
   `quota_mb`, `rate_per_min`, `cleanup_interval_min`.
 
@@ -164,7 +166,10 @@ firewalld:
 
 TURN отвечает клиентам и как STUN (`Binding`). В `iceServers` клиент передаёт
 `username` = `client_id` и `credential` = его `secret` из `users.json` (тот же
-токен, что для WebSocket). Relay к внутренним сетям (RFC1918, loopback,
+токен, что для WebSocket). URL этих серверов клиенты получают в `auth_ok.ice_servers`
+(без credentials): из `turn.urls`, а если список пуст — сервер сам собирает
+`stun:IP:3478` и `turn:IP:3478?transport=udp` по `public_ip` и порту
+`turn.listen_addr` (в логе старта: `turn: ice servers [...]`). Relay к внутренним сетям (RFC1918, loopback,
 link-local, CGNAT) запрещён — защита от использования TURN как прокси во
 внутреннюю сеть; для локальных тестов звонков через relay можно включить
 `turn.allow_private_peers: true` (в продакшене не нужно). Если TURN не удалось

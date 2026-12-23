@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"messenger/internal/readstore"
 	"messenger/internal/testclient"
 )
 
@@ -210,6 +211,52 @@ func TestCallDisconnect(t *testing.T) {
 	}
 	if end.CallID != callID || end.From != bobID || end.Reason != "error" {
 		t.Fatalf("call_end = %+v", end)
+	}
+}
+
+// TestAuthOKIceServers — URL ICE-серверов из конфига TURN приходят в
+// auth_ok.ice_servers (без credentials — их подставляет клиент).
+// Без TURN поле отсутствует (omitempty) — клиент применит фолбэк.
+func TestAuthOKIceServers(t *testing.T) {
+	want := []string{
+		"stun:turn.example.com:3478",
+		"turn:turn.example.com:3478?transport=udp",
+	}
+	srv, _ := testServerWithOptions(t, testServerOpts{
+		readStore:  readstore.NewNoopReadStore(),
+		iceServers: want,
+	})
+	c := mustDial(t, srv.URL)
+	if err := c.Auth(aliceToken); err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+	t.Cleanup(c.Close)
+	ok, err := c.DecodeAuthOK()
+	if err != nil {
+		t.Fatalf("auth_ok: %v", err)
+	}
+	if len(ok.IceServers) != len(want) {
+		t.Fatalf("ice_servers = %v, want %v", ok.IceServers, want)
+	}
+	for i := range want {
+		if ok.IceServers[i] != want[i] {
+			t.Fatalf("ice_servers[%d] = %q, want %q", i, ok.IceServers[i], want[i])
+		}
+	}
+
+	// Без TURN (IceServers не заданы) — поле пустое.
+	srv2, _ := testServer(t)
+	c2 := mustDial(t, srv2.URL)
+	if err := c2.Auth(aliceToken); err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+	t.Cleanup(c2.Close)
+	ok2, err := c2.DecodeAuthOK()
+	if err != nil {
+		t.Fatalf("auth_ok: %v", err)
+	}
+	if len(ok2.IceServers) != 0 {
+		t.Fatalf("ice_servers = %v, want empty", ok2.IceServers)
 	}
 }
 

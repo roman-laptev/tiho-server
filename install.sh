@@ -192,7 +192,8 @@ else
     "public_ip": "",
     "relay_port_range": "49152-65535",
     "realm": "tiho.local",
-    "allow_private_peers": false
+    "allow_private_peers": false,
+    "urls": []
   },
   "media": {
     "root": "${DATA_DIR}/media",

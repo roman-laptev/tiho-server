@@ -233,5 +233,12 @@ TURN-сервер (`internal/turn`) — тонкая обвязка над `gith
   что нужно (см. INSTALL.md).
 - **`public_ip` для NAT.** Клиентам анонсируется `turn.public_ip`; пусто —
   автоопределение (host из `listen_addr` или первый локальный IPv4).
+- **URL клиентам — в `auth_ok.ice_servers`.** Клиент не угадывает адрес TURN:
+  hub отдаёт `Deps.IceServers` (из `turn.Server.ICEURLs()`: `turn.urls`, а при
+  пустом списке — `stun:IP:порт` и `turn:IP:порт?transport=udp` по
+  `public_ip` и порту `listen_addr`) в `auth_ok` (§2.2 PROTOCOL.md). Смена
+  порта/адреса TURN не требует обновления клиентов; credentials
+  (`username`/`credential`) клиент добавляет сам. Пусто — TURN недоступен,
+  клиент работает только P2P (или по фолбэку `host:3478`).
 - **TURN не видит медиа.** DTLS-SRTP шифруется между клиентами; сервер видит
   только адреса/порты и объём трафика (инвариант 1).

@@ -23,10 +23,11 @@ import (
 
 // Server — запущенный TURN-сервер.
 type Server struct {
-	srv  *pionturn.Server
-	conn net.PacketConn
-	addr string
-	pub  string
+	srv     *pionturn.Server
+	conn    net.PacketConn
+	addr    string
+	pub     string
+	iceURLs []string
 }
 
 // Start поднимает TURN-сервер (UDP) по конфигу. Ошибка не фатальна для
@@ -78,10 +79,11 @@ func Start(cfg config.TurnConfig, users *auth.Users) (*Server, error) {
 	}
 
 	return &Server{
-		srv:  srv,
-		conn: conn,
-		addr: conn.LocalAddr().String(),
-		pub:  publicIP.String(),
+		srv:     srv,
+		conn:    conn,
+		addr:    conn.LocalAddr().String(),
+		pub:     publicIP.String(),
+		iceURLs: buildICEURLs(cfg.URLs, publicIP, conn.LocalAddr().String()),
 	}, nil
 }
 
@@ -90,6 +92,39 @@ func (s *Server) Addr() string { return s.addr }
 
 // PublicIP — IP, который TURN анонсирует клиентам как relay-адрес.
 func (s *Server) PublicIP() string { return s.pub }
+
+// ICEURLs — URL ICE-серверов для ice_servers в auth_ok: STUN и TURN (UDP)
+// на анонсируемом адресе. Возвращается копия: вызывающий может менять срез.
+func (s *Server) ICEURLs() []string {
+	out := make([]string, len(s.iceURLs))
+	copy(out, s.iceURLs)
+	return out
+}
+
+// buildICEURLs собирает URL ICE-серверов: явные urls из конфига (пустые
+// отбрасываются), иначе — авто из public_ip и порта листенера:
+// "stun:<host>:<port>" и "turn:<host>:<port>?transport=udp".
+// TURN отвечает и как STUN, поэтому один адрес закрывает оба.
+func buildICEURLs(explicit []string, publicIP net.IP, listenAddr string) []string {
+	var out []string
+	for _, u := range explicit {
+		if s := strings.TrimSpace(u); s != "" {
+			out = append(out, s)
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	_, port, err := net.SplitHostPort(listenAddr)
+	if err != nil || port == "" {
+		return nil
+	}
+	hostPort := net.JoinHostPort(publicIP.String(), port)
+	return []string{
+		"stun:" + hostPort,
+		"turn:" + hostPort + "?transport=udp",
+	}
+}
 
 // Close останавливает TURN-сервер и закрывает UDP-сокет.
 func (s *Server) Close() error {

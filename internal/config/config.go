@@ -40,6 +40,12 @@ type TurnConfig struct {
 	// Только для локальных тестов звонков через relay; по умолчанию false
 	// (внутренние сети, loopback, link-local, CGNAT запрещены).
 	AllowPrivatePeers bool `json:"allow_private_peers"`
+	// URLs — готовые URL ICE-серверов, которые сервер отдаёт клиентам в
+	// auth_ok.ice_servers (например "stun:turn.example.com:3478",
+	// "turn:turn.example.com:3478?transport=udp"). Без credentials — их
+	// клиент подставляет сам (username=client_id, credential=token).
+	// Пусто — вычисляются автоматически из public_ip и порта listen_addr.
+	URLs []string `json:"urls"`
 }
 
 // IsEnabled — TURN включён (по умолчанию да, если ключ не задан).

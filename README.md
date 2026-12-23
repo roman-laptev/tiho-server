@@ -99,7 +99,9 @@ offline — ошибка `buffer_unavailable`.
 - `turn` — встроенный TURN-сервер для голосовых звонков 1:1 (UDP, он же STUN):
   `enabled` (`true`), `listen_addr` (`:3478`), `public_ip` (пусто —
   автоопределение; за NAT — внешний IP), `relay_port_range` (`49152-65535`),
-  `realm` (`tiho.local`), `allow_private_peers` (`false`). Аутентификация —
+  `realm` (`tiho.local`), `allow_private_peers` (`false`), `urls` (URL
+  ICE-серверов для `auth_ok.ice_servers`; пусто — авто из `public_ip` и
+  порта `listen_addr`). Аутентификация —
   `username = client_id`, `credential = secret` (тот же bearer-токен).
   Файрвол: UDP 3478 + UDP-диапазон relay-портов (см. INSTALL.md, ARCHITECTURE.md §14)
 - `media` — медиа-слой: `root` (каталог blob'ов), `ttl_hours` (TTL по mtime),

@@ -173,6 +173,27 @@ func main() {
 		log.Printf("keystore: redis unavailable, keys in-memory only")
 	}
 
+	// Встроенный TURN-сервер для голосовых звонков 1:1 (UDP, он же STUN).
+	// Запускается до hub.New: hub отдаёт клиентам ice_servers в auth_ok.
+	// Ошибка старта не фатальна: сервер работает, звонки в деградации
+	// (остаётся P2P, без relay-фолбэка).
+	var turnSrv *turn.Server
+	var iceURLs []string
+	if cfg.Turn.IsEnabled() {
+		ts, err := turn.Start(cfg.Turn, users)
+		if err != nil {
+			log.Printf("turn unavailable: %v (calls degraded)", err)
+		} else {
+			turnSrv = ts
+			iceURLs = ts.ICEURLs()
+			log.Printf("turn: listening on %s (public %s, relay %s, realm %s)",
+				ts.Addr(), ts.PublicIP(), cfg.Turn.RelayPortRange, cfg.Turn.Realm)
+			log.Printf("turn: ice servers %v", iceURLs)
+		}
+	} else {
+		log.Printf("turn: disabled by config")
+	}
+
 	h := hub.New(hub.Deps{
 		Users:          users,
 		Chats:          chatsRepo,
@@ -187,27 +208,11 @@ func main() {
 		Profiles:       profiles,
 		Groups:         groupsStore,
 		Keys:           keys,
+		IceServers:     iceURLs,
 	})
 
 	upgrader := websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool { return true },
-	}
-
-	// Встроенный TURN-сервер для голосовых звонков 1:1 (UDP, он же STUN).
-	// Ошибка старта не фатальна: сервер работает, звонки в деградации
-	// (остаётся P2P, без relay-фолбэка).
-	var turnSrv *turn.Server
-	if cfg.Turn.IsEnabled() {
-		ts, err := turn.Start(cfg.Turn, users)
-		if err != nil {
-			log.Printf("turn unavailable: %v (calls degraded)", err)
-		} else {
-			turnSrv = ts
-			log.Printf("turn: listening on %s (public %s, relay %s, realm %s)",
-				ts.Addr(), ts.PublicIP(), cfg.Turn.RelayPortRange, cfg.Turn.Realm)
-		}
-	} else {
-		log.Printf("turn: disabled by config")
 	}
 
 	http.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {

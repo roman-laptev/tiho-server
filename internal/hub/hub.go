@@ -55,6 +55,9 @@ type Deps struct {
 	// 0 — дефолт 30 с (callRingTimeout). Поле нужно тестам, чтобы не ждать
 	// реальные 30 секунд.
 	CallRingTimeout time.Duration
+	// IceServers — URL ICE-серверов (STUN/TURN) для auth_ok.ice_servers.
+	// Пусто — TURN недоступен, поле в auth_ok не передаётся.
+	IceServers []string
 }
 
 type Hub struct {
@@ -191,6 +194,7 @@ func (h *Hub) Auth(c Conn, f *protocol.AuthFrame) (string, bool, string) {
 		Chats:        views,
 		ReadHWM:      hwm,
 		Profiles:     h.profilesFor(clientID),
+		IceServers:   h.deps.IceServers,
 	})
 
 	h.broadcastPresence(clientID, true, now)
