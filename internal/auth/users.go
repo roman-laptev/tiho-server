@@ -41,3 +41,14 @@ func (u *Users) Exists(id string) bool {
 	_, ok := u.byID[id]
 	return ok
 }
+
+// Secret — секрет (пароль, он же bearer-токен) пользователя по clientID.
+// Нужен TURN-серверу: клиент передаёт USERNAME=clientID, PASSWORD=секрет,
+// а ключ long-term credentials считается как MD5(clientID:realm:secret).
+func (u *Users) Secret(id string) (string, bool) {
+	user, ok := u.byID[id]
+	if !ok {
+		return "", false
+	}
+	return user.Secret, true
+}

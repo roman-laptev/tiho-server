@@ -25,6 +25,14 @@
     "MaxTotalConns": 1024,
     "MaxFrameBytes": 131072
   },
+  "turn": {
+    "enabled": true,
+    "listen_addr": ":3478",
+    "public_ip": "",
+    "relay_port_range": "49152-65535",
+    "realm": "tiho.local",
+    "allow_private_peers": false
+  },
   "media": {
     "root": "/tmp/123/media",
     "ttl_hours": 72,

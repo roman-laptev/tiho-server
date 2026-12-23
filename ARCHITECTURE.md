@@ -203,3 +203,35 @@ GET `/keys/{id}`, PROTOCOL.md §4.10) и не участвует в рукопо
   конкретном чате — это метаданные, как presence.
 - **Свой лимит — 1 кадр / 3 с, burst 2.** Клиент и сервер используют один
   шаг, а burst прощает дребезг сети на границе окна.
+
+## 14. Встроенный TURN (голосовые звонки 1:1)
+
+TURN-сервер (`internal/turn`) — тонкая обвязка над `github.com/pion/turn/v5`,
+работает в процессе `tiho-server` по UDP (по умолчанию `:3478`).
+
+- **Один процесс, один бинарник.** Отдельного TURN-демона и внешних сервисов
+  нет; запуск/остановка — вместе с сервером (`main.go`). Ошибка старта TURN не
+  фатальна: сервер работает с логом `turn unavailable: ... (calls degraded)`,
+  звонки остаются возможны только P2P — тот же принцип degraded mode, что у
+  Redis и медиа.
+- **Long-term credentials на существующем токене.** Клиент передаёт в
+  `iceServers` `username = client_id`, `credential = secret` (bearer-токен из
+  `users.json`). `AuthHandler` проверяет пару через те же данные (`Users.Secret`
+  + `Users.Authenticate`) и возвращает ключ `MD5(clientID:realm:secret)`
+  (`turn.GenerateAuthKey`). Временные credentials (TURN REST API) не
+  используются: клиент уже аутентифицирован (инвариант 2 из
+  `docs/calls/02-invariants.md`).
+- **STUN бесплатно.** `pion/turn` отвечает и на STUN `Binding` — отдельный
+  STUN-сервер не нужен, клиенту достаточно одного `iceServers`-URL.
+- **Фильтр peer-адресов.** `PermissionHandler` разрешает relay только к
+  публичным адресам: RFC1918/ULA, loopback, link-local, CGNAT (`100.64/10`),
+  multicast и `0.0.0.0/8` запрещены — TURN нельзя использовать как прокси во
+  внутреннюю сеть (SSRF). Исключение — `turn.allow_private_peers: true` (только
+  локальные тесты звонков через relay).
+- **Relay-порты — диапазон из конфига** (`turn.relay_port_range`,
+  49152–65535) вместо случайных: администратор открывает в файрволе ровно то,
+  что нужно (см. INSTALL.md).
+- **`public_ip` для NAT.** Клиентам анонсируется `turn.public_ip`; пусто —
+  автоопределение (host из `listen_addr` или первый локальный IPv4).
+- **TURN не видит медиа.** DTLS-SRTP шифруется между клиентами; сервер видит
+  только адреса/порты и объём трафика (инвариант 1).

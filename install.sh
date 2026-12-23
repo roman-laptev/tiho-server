@@ -186,6 +186,14 @@ else
     "MaxTotalConns": 1024,
     "MaxFrameBytes": 131072
   },
+  "turn": {
+    "enabled": true,
+    "listen_addr": ":3478",
+    "public_ip": "",
+    "relay_port_range": "49152-65535",
+    "realm": "tiho.local",
+    "allow_private_peers": false
+  },
   "media": {
     "root": "${DATA_DIR}/media",
     "ttl_hours": 72,
@@ -369,7 +377,8 @@ cat <<EOF
 Дальше:
   1) отредактируйте пользователей и чаты (${USERS_FILE}, ${CHATS_FILE});
   2) если меняли файлы — перезапустите: systemctl restart ${UNIT_NAME};
-  3) откройте порт в файрволе (по умолчанию 8080/tcp);
+  3) откройте порты в файрволе: 8080/tcp, а для звонков — 3478/udp и
+     диапазон relay-портов 49152-65535/udp (см. INSTALL.md);
   4) опционально — установите бота «DeepSeek»:
      https://github.com/roman-laptev/tiho-bot (см. INSTALL.md там).
 EOF

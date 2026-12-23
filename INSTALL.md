@@ -11,6 +11,9 @@
 - Redis 7+ — **опционально**: без него сервер работает в деградации
   (online-доставка работает, offline-очередь недоступна — `buffer_unavailable`)
 - свободный TCP-порт (по умолчанию `8080`)
+- свободные UDP-порт TURN (по умолчанию `3478`) и диапазон relay-портов
+  (`49152–65535`) — для голосовых звонков 1:1; можно отключить
+  (`"turn": {"enabled": false}` в `config.json`, тогда звонки только P2P)
 - Go на сервере **не нужен** — ставится готовый бинарник
 
 ## Быстрая установка
@@ -112,6 +115,12 @@
 - `reaction_buffer` — TTL/лимит буфера реакций;
 - `rate_limit` — лимиты token bucket (сообщения, ack, read, presence, реакции,
   подключения, размер кадра);
+- `turn` — встроенный TURN-сервер для голосовых звонков 1:1: `enabled`
+  (по умолчанию `true`), `listen_addr` (`:3478`), `public_ip` (пусто —
+  автоопределение; за NAT укажите внешний IP), `relay_port_range`
+  (`49152-65535`), `realm` (`tiho.local`), `allow_private_peers` (по умолчанию
+  `false` — relay к внутренним сетям запрещён; `true` — только для локальных
+  тестов);
 - `media` — `root` (blob'ы), `avatars_root`, `ttl_hours`, `max_file_size_mb`,
   `quota_mb`, `rate_per_min`, `cleanup_interval_min`.
 
@@ -125,6 +134,42 @@
 
 Без Redis сервер стартует с сообщением `redis unavailable: ... (degraded mode)`:
 доставка онлайн работает, offline-буфер, `read_hwm` и реакции не сохраняются.
+
+### Файрвол (TURN для голосовых звонков)
+
+Встроенный TURN-сервер слушает **UDP-порт 3478** (`turn.listen_addr`) и на
+каждый звонок открывает relay-сокет из диапазона `turn.relay_port_range`
+(по умолчанию `49152–65535/UDP`). Открыть в файрволе нужно именно UDP:
+
+    sudo ufw allow 3478/udp
+    sudo ufw allow 49152:65535/udp
+
+firewalld:
+
+    sudo firewall-cmd --permanent --add-port=3478/udp
+    sudo firewall-cmd --permanent --add-port=49152-65535/udp
+    sudo firewall-cmd --reload
+
+В облачных security group тоже откройте UDP 3478 и UDP-диапазон relay-портов.
+Диапазон можно сузить (например, `50000-50100`) — тогда так же поправьте
+`turn.relay_port_range` в `config.json`.
+
+За NAT укажите в `config.json` `turn.public_ip` — внешний IP сервера (клиенты
+получат его в ICE-кандидатах relay). Если поле пустое, TURN возьмёт host из
+`turn.listen_addr` или первый локальный IPv4 — для сервера с публичным IP
+это подходит, за NAT — нет.
+
+Проверка: `ss -lunp | grep 3478` — порт слушается, в логе строка
+`turn: listening on 0.0.0.0:3478 (public ..., relay 49152-65535, realm tiho.local)`.
+
+TURN отвечает клиентам и как STUN (`Binding`). В `iceServers` клиент передаёт
+`username` = `client_id` и `credential` = его `secret` из `users.json` (тот же
+токен, что для WebSocket). Relay к внутренним сетям (RFC1918, loopback,
+link-local, CGNAT) запрещён — защита от использования TURN как прокси во
+внутреннюю сеть; для локальных тестов звонков через relay можно включить
+`turn.allow_private_peers: true` (в продакшене не нужно). Если TURN не удалось
+запустить (порт занят и т.п.), сервер стартует с логом
+`turn unavailable: ... (calls degraded)` — звонки остаются возможны только P2P.
 
 ## Запуск и управление
 
@@ -151,6 +196,8 @@
    у первого появится `presence` про `bob:true`.
 3. Извне порт должен быть доступен — откройте `8080/tcp` в файрволе
    (ufw/firewalld/облачная security group).
+4. В логе должна быть строка `turn: listening on ...` — встроенный TURN
+   поднялся (подробности и порты — см. «Файрвол (TURN для голосовых звонков)»).
 
 ## Обновление
 
@@ -181,6 +228,9 @@
 | `protect home`/нет прав на запись | `ReadWritePaths` в юните должен включать `/var/lib/tiho-server` |
 | `systemd не обнаружен (контейнер?)` | в контейнере без systemd запустите вручную: `CONFIG=/etc/tiho-server/config.json /opt/tiho-server/tiho-server` |
 | кто-то извне не подключается | не открыт порт 8080/tcp в файрволе; проверьте `listen_addr` (не `127.0.0.1`) |
+| `turn unavailable: turn: listen :3478: ... address already in use` | UDP-порт 3478 занят: `ss -lunp \| grep 3478`, поменяйте `turn.listen_addr` или отключите TURN (`turn.enabled: false`) — звонки останутся только P2P |
+| `turn unavailable: turn: public_ip ... невалидный IP` | опечатка в `turn.public_ip`; исправьте или оставьте поле пустым (автоопределение) |
+| звонки идут только в одной сети (P2P), через TURN не соединяются | не открыт UDP 3478 или UDP-диапазон relay-портов в файрволе/security group; или за NAT не задан `turn.public_ip` |
 
 ## Опционально: установка бота
 

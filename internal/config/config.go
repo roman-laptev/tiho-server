@@ -21,6 +21,32 @@ type MediaConfig struct {
 	AvatarsRoot string `json:"avatars_root"`
 }
 
+// TurnConfig — встроенный TURN-сервер для голосовых звонков 1:1.
+type TurnConfig struct {
+	// Enabled — включён ли TURN. Указатель, чтобы отличить отсутствие ключа
+	// в старом config.json (→ включён) от явного "enabled": false.
+	Enabled *bool `json:"enabled"`
+	// ListenAddr — адрес и порт UDP-листенера TURN (по умолчанию ":3478").
+	ListenAddr string `json:"listen_addr"`
+	// PublicIP — публичный IP, который TURN анонсирует клиентам (relay).
+	// Пусто — автоопределение: host из listen_addr или первый локальный IPv4.
+	PublicIP string `json:"public_ip"`
+	// RelayPortRange — диапазон relay-портов "MIN-MAX" (по умолчанию
+	// "49152-65535"). Должен быть открыт в файрволе (UDP).
+	RelayPortRange string `json:"relay_port_range"`
+	// Realm — realm TURN (по умолчанию "tiho.local").
+	Realm string `json:"realm"`
+	// AllowPrivatePeers — разрешить relay к приватным peer-адресам.
+	// Только для локальных тестов звонков через relay; по умолчанию false
+	// (внутренние сети, loopback, link-local, CGNAT запрещены).
+	AllowPrivatePeers bool `json:"allow_private_peers"`
+}
+
+// IsEnabled — TURN включён (по умолчанию да, если ключ не задан).
+func (c TurnConfig) IsEnabled() bool {
+	return c.Enabled == nil || *c.Enabled
+}
+
 type Config struct {
 	ListenAddr string `json:"listen_addr"`
 	RedisAddr  string `json:"redis_addr"`
@@ -35,6 +61,7 @@ type Config struct {
 	ReactionBuffer buffer.ReactionLimits `json:"reaction_buffer"`
 	RateLimit      ratelimit.Config      `json:"rate_limit"`
 	Media          MediaConfig           `json:"media"`
+	Turn           TurnConfig            `json:"turn"`
 	Verbose        bool                  `json:"verbose"`
 }
 
@@ -125,6 +152,16 @@ func Load() (*Config, error) {
 	// Файл групп по умолчанию — рядом с конфигом.
 	if c.GroupsFile == "" {
 		c.GroupsFile = "groups.json"
+	}
+	// TURN (голосовые звонки 1:1): адрес, диапазон relay-портов и realm.
+	if c.Turn.ListenAddr == "" {
+		c.Turn.ListenAddr = ":3478"
+	}
+	if c.Turn.RelayPortRange == "" {
+		c.Turn.RelayPortRange = "49152-65535"
+	}
+	if c.Turn.Realm == "" {
+		c.Turn.Realm = "tiho.local"
 	}
 	return &c, nil
 }

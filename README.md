@@ -26,7 +26,7 @@ WebSocket-relay для мессенджера с 1:1-чатами и групп�
 
 ## Требования
 
-- Go 1.22+
+- Go 1.24+ (зависимость `github.com/pion/turn/v5` для встроенного TURN)
 - Redis 7+ (опционально; без него сервер работает в деградации: online-доставка жива, offline — `buffer_unavailable`)
 
 ## Запуск
@@ -77,10 +77,11 @@ offline — ошибка `buffer_unavailable`.
 
     go test ./... -v
 
-Тесты по пакетам: `internal/hub` (26: auth, presence, online-доставка, `ack`,
+Тесты по пакетам: `internal/hub` (auth, presence, online-доставка, `ack`,
 `read`, `unknown_chat`, rate_limit, supersede, offline-буфер, дедуп `seen`,
-`read_hwm`, группы, `key_request`), `internal/groups`, `internal/keystore`,
-`internal/media`, `internal/profile`, `internal/seq`.
+`read_hwm`, группы, `key_request`, `typing`, звонки `call_*`), `internal/groups`,
+`internal/keystore`, `internal/media`, `internal/profile`, `internal/seq`,
+`internal/turn` (аутентификация, permission-фильтр, STUN Binding, Allocate).
 
 Тесты с Redis (`TestOfflineBuffer`, `TestSeenDedup`, `TestReadHWMPersisted`)
 **скипаются**, если Redis недоступен (`t.Skip`). Так что `go test` работает и без Redis,
@@ -95,6 +96,12 @@ offline — ошибка `buffer_unavailable`.
 - `users_file` / `chats_file` — статические списки пользователей и чатов
 - `buffer` — лимиты `msg`-буфера (`TTL`, `MaxBytes`, `MaxMsgs`, `GlobalMax`)
 - `rate_limit` — лимиты token bucket (см. PROTOCOL.md §14)
+- `turn` — встроенный TURN-сервер для голосовых звонков 1:1 (UDP, он же STUN):
+  `enabled` (`true`), `listen_addr` (`:3478`), `public_ip` (пусто —
+  автоопределение; за NAT — внешний IP), `relay_port_range` (`49152-65535`),
+  `realm` (`tiho.local`), `allow_private_peers` (`false`). Аутентификация —
+  `username = client_id`, `credential = secret` (тот же bearer-токен).
+  Файрвол: UDP 3478 + UDP-диапазон relay-портов (см. INSTALL.md, ARCHITECTURE.md §14)
 - `media` — медиа-слой: `root` (каталог blob'ов), `ttl_hours` (TTL по mtime),
   `max_file_size_mb`, `quota_mb` (на пользователя), `rate_per_min`,
   `cleanup_interval_min` (период janitor'а). Redis для медиа **не нужен**:
@@ -159,4 +166,7 @@ offline — ошибка `buffer_unavailable`.
     internal/profile/         — имена и аватарки пользователей (profiles.json)
     internal/groups/          — название и аватарка групп (groups.json)
     internal/keystore/        — pre-key bundle'ы клиентов (`/keys`)
+    internal/turn/            — встроенный TURN-сервер (pion/turn) для звонков:
+                                long-term credentials на Bearer-токене, фильтр
+                                peer-адресов, relay-порты из конфига
     internal/testclient/      — headless-клиент для тестов
