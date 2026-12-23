@@ -19,6 +19,7 @@
     "ReadPerSec": 5, "ReadBurst": 10,
     "PresencePerSec": 2, "PresenceBurst": 5,
     "ReactionPerSec": 2, "ReactionBurst": 4,
+    "CallPerSec": 10, "CallBurst": 20,
     "PreAuthConnsPerMin": 20, "PreAuthBurst": 5,
     "MaxUnauthSocketsPerIP": 5,
     "MaxTotalConns": 1024,

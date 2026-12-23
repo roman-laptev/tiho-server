@@ -119,6 +119,51 @@ func (c *Client) SendPresenceSet(active bool) error {
 	})
 }
 
+// SendCallOffer отправляет call_offer — начало звонка (PROTOCOL.md §4.13).
+func (c *Client) SendCallOffer(callID, to, sdp string) error {
+	return c.SendRaw(protocol.CallOfferFrame{
+		Type:   "call_offer",
+		CallID: callID,
+		To:     to,
+		SDP:    sdp,
+	})
+}
+
+// SendCallAnswer отправляет call_answer — вызываемый принял звонок.
+func (c *Client) SendCallAnswer(callID, sdp string) error {
+	return c.SendRaw(protocol.CallAnswerFrame{
+		Type:   "call_answer",
+		CallID: callID,
+		SDP:    sdp,
+	})
+}
+
+// SendCallIce отправляет call_ice — ICE-кандидат звонка.
+func (c *Client) SendCallIce(callID string, candidate json.RawMessage) error {
+	return c.SendRaw(protocol.CallIceFrame{
+		Type:      "call_ice",
+		CallID:    callID,
+		Candidate: candidate,
+	})
+}
+
+// SendCallEnd отправляет call_end — завершение звонка.
+func (c *Client) SendCallEnd(callID, reason string) error {
+	return c.SendRaw(protocol.CallEndFrame{
+		Type:   "call_end",
+		CallID: callID,
+		Reason: reason,
+	})
+}
+
+// SendCallReject отправляет call_reject — отклонение входящего звонка.
+func (c *Client) SendCallReject(callID string) error {
+	return c.SendRaw(protocol.CallRejectFrame{
+		Type:   "call_reject",
+		CallID: callID,
+	})
+}
+
 // SendAck отправляет ack-кадр.
 func (c *Client) SendAck(chatID string, seq int64) error {
 	return c.SendRaw(protocol.AckFrame{
@@ -308,6 +353,71 @@ func (c *Client) DecodeError() (*protocol.ErrorFrame, error) {
 		return nil, err
 	}
 	var f protocol.ErrorFrame
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+// DecodeCallOffer декодирует call_offer (сервер → вызываемому).
+func (c *Client) DecodeCallOffer() (*protocol.CallOfferOutFrame, error) {
+	raw, err := c.Wait("call_offer")
+	if err != nil {
+		return nil, err
+	}
+	var f protocol.CallOfferOutFrame
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+// DecodeCallAnswer декодирует call_answer (сервер → инициатору).
+func (c *Client) DecodeCallAnswer() (*protocol.CallAnswerOutFrame, error) {
+	raw, err := c.Wait("call_answer")
+	if err != nil {
+		return nil, err
+	}
+	var f protocol.CallAnswerOutFrame
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+// DecodeCallIce декодирует call_ice (сервер → собеседнику).
+func (c *Client) DecodeCallIce() (*protocol.CallIceOutFrame, error) {
+	raw, err := c.Wait("call_ice")
+	if err != nil {
+		return nil, err
+	}
+	var f protocol.CallIceOutFrame
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+// DecodeCallEnd декодирует call_end (сервер → собеседнику).
+func (c *Client) DecodeCallEnd() (*protocol.CallEndOutFrame, error) {
+	raw, err := c.Wait("call_end")
+	if err != nil {
+		return nil, err
+	}
+	var f protocol.CallEndOutFrame
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+// DecodeCallReject декодирует call_reject (сервер → инициатору).
+func (c *Client) DecodeCallReject() (*protocol.CallRejectOutFrame, error) {
+	raw, err := c.Wait("call_reject")
+	if err != nil {
+		return nil, err
+	}
+	var f protocol.CallRejectOutFrame
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return nil, err
 	}

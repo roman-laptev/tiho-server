@@ -51,6 +51,10 @@ type Deps struct {
 	Groups *groups.Store
 	// Keys — опубликованные pre-key bundle'ы (E2E). Может быть nil.
 	Keys *keystore.Store
+	// CallRingTimeout — таймаут ожидания ответа на звонок (ringing).
+	// 0 — дефолт 30 с (callRingTimeout). Поле нужно тестам, чтобы не ждать
+	// реальные 30 секунд.
+	CallRingTimeout time.Duration
 }
 
 type Hub struct {
@@ -67,6 +71,9 @@ type Hub struct {
 	// каждый pong активного клиента. Хранится только в памяти: после
 	// рестарта сервера все «не в сети» — это честный статус.
 	lastSeen map[string]int64
+	// calls — активные 1-на-1 звонки (ключ — call_id). Только память:
+	// состояние эфемерное, рестарт сервера обрывает звонки (инвариант 4).
+	calls map[string]*CallState
 }
 
 func New(d Deps) *Hub {
@@ -78,6 +85,7 @@ func New(d Deps) *Hub {
 		conns:    map[string]Conn{},
 		active:   map[string]bool{},
 		lastSeen: map[string]int64{},
+		calls:    map[string]*CallState{},
 	}
 }
 
@@ -936,6 +944,10 @@ func (h *Hub) OnDisconnect(c Conn, clientID string) {
 	if ok && cur == c {
 		h.deps.Logger.Event(clientID, "disconnected")
 		h.broadcastPresence(clientID, false, now)
+		// Обрыв связи участника завершает его звонки (call_end, reason=error).
+		// Только для текущего соединения: вытесненное (4409) звонки нового
+		// соединения не трогает.
+		h.endCallsOf(clientID)
 	}
 }
 
@@ -1036,6 +1048,9 @@ func (h *Hub) recipientsStatus(chat chats.Chat, from string) []protocol.Recipien
 func (h *Hub) Shutdown() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	// Таймеры звонков останавливаем до закрытия сокетов, чтобы они не
+	// сработали уже после shutdown.
+	h.stopCallTimers()
 	for _, c := range h.conns {
 		c.CloseWith(protocol.CloseGoingAway)
 	}

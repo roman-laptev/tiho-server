@@ -643,6 +643,77 @@ Authorization: Bearer <token>
   периодом 400 мс и идёт по кругу. При системной настройке «уменьшить
   движение» анимация отключается — показывается статичное «…».
 
+### 4.13. Голосовые звонки 1-на-1 (call_*)
+
+WebSocket-only signaling для WebRTC-звонка между двумя пользователями.
+Сервер — «тупой» ретранслятор: SDP и ICE-кандидатов не парсит, звонки не
+буферизует, состояние держит только в памяти (без Redis). Голос идёт
+напрямую (P2P) или через TURN. Рестарт сервера обрывает звонки.
+
+#### 4.13.1. Клиент → сервер
+
+Начало звонка (инициатор, SDP offer) — `to` обязателен:
+```json
+{"type":"call_offer","call_id":"c-1","to":"bob","sdp":"v=0..."}
+```
+Ответ вызываемого (SDP answer):
+```json
+{"type":"call_answer","call_id":"c-1","sdp":"v=0..."}
+```
+ICE-кандидат (trickle, в обе стороны):
+```json
+{"type":"call_ice","call_id":"c-1","candidate":{"candidate":"candidate:...","sdpMid":"0","sdpMLineIndex":0}}
+```
+Завершение звонка участником:
+```json
+{"type":"call_end","call_id":"c-1","reason":"hangup"}
+```
+Отклонение входящего звонка (только вызываемый):
+```json
+{"type":"call_reject","call_id":"c-1"}
+```
+
+- `call_id` — генерирует инициатор (UUID/случайная строка); сервер
+  уникальность не проверяет, повтор `call_offer` с тем же id игнорируется.
+- `candidate` — opaque JSON (RTCIceCandidateInit), сервер пробрасывает как
+  есть и в содержимое не заглядывает.
+- `reason` от клиента — только `hangup` | `error`; пустое или неизвестное
+  значение трактуется как `hangup`. `timeout`/`offline` подделать нельзя.
+
+#### 4.13.2. Сервер → клиенту
+
+В ответных кадрах сервер добавляет `from` — участник, от которого кадр.
+```json
+{"type":"call_offer","call_id":"c-1","from":"alice","sdp":"v=0..."}
+{"type":"call_answer","call_id":"c-1","sdp":"v=0..."}
+{"type":"call_ice","call_id":"c-1","from":"alice","candidate":{...}}
+{"type":"call_end","call_id":"c-1","from":"alice","reason":"hangup"}
+{"type":"call_reject","call_id":"c-1","from":"bob"}
+```
+`call_end.reason`: `hangup` | `error` (от участника), `timeout` | `offline`
+(только сервер).
+
+#### 4.13.3. Правила
+
+1. Только online: `call_offer` офлайн-адресату → инициатору сразу
+   `call_end` с `reason:"offline"`, звонок не создаётся (буфера нет).
+2. Таймаут ringing: 30 с без `call_answer` → обоим участникам `call_end`
+   с `reason:"timeout"`, состояние удаляется.
+3. Роли: `call_answer`/`call_reject` — только вызываемый; `call_end`/
+   `call_ice` — только участники звонка. Чужой или неизвестный `call_id` —
+   молча дроп (без error).
+4. Валидация: пустые `call_id`/`to`/`sdp`/`candidate`, звонок самому себе —
+   `error bad_request`.
+5. Завершение: `call_end`/`call_reject` удаляют состояние (таймер
+   останавливается) и пересылаются собеседнику (`call_end`/`call_reject`).
+6. Обрыв связи участника завершает его звонки: собеседнику уходит
+   `call_end` с `reason:"error"`.
+7. Не E2E: сервер видит SDP/ICE (адреса), но не голос.
+8. Состояние — только в памяти (map в Hub); рестарт сервера обрывает
+   звонки.
+9. Rate limit: все `call_*` кадры делят одну корзину 10/сек, burst 20
+   (§14); при превышении — `error rate_limited`, кадр не обрабатывается.
+
 ## 5. Подтверждения (ACK)
 
 ### 5.1. B → сервер (после локального сохранения msg)
@@ -752,8 +823,8 @@ ref — опциональный объект с идентификаторам�
 
 ## 10. Сводка кадров
 
-Клиент → сервер: auth, msg, msg_cancel, ack, read, reaction, presence_query, presence_set, profile_update, group_update, key_request, typing, pong
-Сервер → клиент: auth_ok / auth_err, presence, msg, msg_result, msg_cancel_result, ack, read, read_result, reaction, profile, profile_update_result, group, group_update_result, key_request, typing, ping, error
+Клиент → сервер: auth, msg, msg_cancel, ack, read, reaction, presence_query, presence_set, profile_update, group_update, key_request, typing, call_offer, call_answer, call_ice, call_end, call_reject, pong
+Сервер → клиент: auth_ok / auth_err, presence, msg, msg_result, msg_cancel_result, ack, read, read_result, reaction, profile, profile_update_result, group, group_update_result, key_request, typing, call_offer, call_answer, call_ice, call_end, call_reject, ping, error
 
 ## 11. Edge cases
 
@@ -776,6 +847,7 @@ ref — опциональный объект с идентификаторам�
 17. seq не плотный. Клиент не должен вычислять «следующий seq» или полагаться на seq+1. Только сравнение ≤/>.
 18. reply_to / forwarded_from — опциональные поля msg. Сервер не валидирует. Клиент отображает, если данные есть. Reply на reply / forward forward — один уровень (без цепочки).
 19. typing. Эфемерный кадр: не буферизуется, offline-участники его не получают; не-член или неизвестный чат — молча дроп без error; после реконнекта индикатор гаснет по клиентскому TTL (5 с). На last_seen, presence и read_hwm не влияет.
+20. Звонки. Состояние только в памяти: рестарт сервера обрывает звонки (оба клиента завершают по обрыву ICE). Офлайн-адресат → `call_end offline`. Нет ответа 30 с → `call_end timeout` обоим. Обрыв связи участника → собеседнику `call_end error`. Повтор `call_offer` с тем же `call_id` игнорируется; чужие/неизвестные `call_id` — молча дроп (§4.13).
 
 ## 12. Что НЕ делает сервер
 
@@ -788,6 +860,7 @@ ref — опциональный объект с идентификаторам�
 - Не поддерживает мультиустройство (одно соединение на client_id).
 - Не буферизует read как кадры (только read_hwm).
 - Не хранит и не буферизует `typing` — только online-рассылка участникам чата (§4.12).
+- Не парсит SDP/ICE и не хранит звонки — только in-memory ретрансляция signaling `call_*` (§4.13).
 - Не персистит read_hwm (Redis без AOF; known limitation).
 - Не валидирует reply_to / forwarded_from (пробрасывает).
 
@@ -803,6 +876,7 @@ ref — опциональный объект с идентификаторам�
 | Медиа | да: E2E-blob на сервере, HTTP upload/download, AES-256-GCM (§15) | — |
 | Reply / Forward | да (§4.6, §4.7) | — |
 | Индикатор набора | да: `typing` — эфемерный сигнал без хранения (§4.12) | — |
+| Голосовые звонки 1-на-1 | да: WebSocket signaling `call_*`, состояние в памяти (§4.13) | TURN-сервер, звонки в группах |
 | Persistence read_hwm | Redis без AOF | ReadStore → SQLite/Redis+AOF |
 | Persistence seq | память + инициализация из Redis | то же (из server_ts) |
 | Rate limiting | в памяти сервера | при мультиинстансе — Redis/Lua |
@@ -836,6 +910,7 @@ Post-auth (по client_id):
 | keys_put (POST /keys) | 10 / мин | 10 | HTTP 429 |
 | key_request | 2 / сек | 5 | error rate_limited |
 | typing | 1 / 3 сек | 2 | error rate_limited, кадр не рассылается |
+| call_offer, call_answer, call_ice, call_end, call_reject | 10 / сек | 20 | error rate_limited (общая корзина `call`) |
 
 Глобальные:
 | Лимит | Значение | При превышении |

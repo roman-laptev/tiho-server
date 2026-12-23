@@ -106,6 +106,14 @@ func Load() (*Config, error) {
 	if c.RateLimit.TypingBurst <= 0 {
 		c.RateLimit.TypingBurst = 2
 	}
+	// Лимит signaling-кадров звонков: 10/сек, burst 20 (PROTOCOL.md §4.13).
+	// Burst 20 — запас на пачку ICE-кандидатов при trickle.
+	if c.RateLimit.CallPerSec <= 0 {
+		c.RateLimit.CallPerSec = 10
+	}
+	if c.RateLimit.CallBurst <= 0 {
+		c.RateLimit.CallBurst = 20
+	}
 	// Каталог аватарок по умолчанию — <media.root>/avatars.
 	if c.Media.AvatarsRoot == "" && c.Media.Root != "" {
 		c.Media.AvatarsRoot = filepath.Join(c.Media.Root, "avatars")

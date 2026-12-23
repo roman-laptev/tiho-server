@@ -320,6 +320,62 @@ func (c *Conn) ReadLoop() {
 				continue
 			}
 			c.hub.OnKeyRequest(c, &f)
+		case "call_offer":
+			var f protocol.CallOfferFrame
+			if err := json.Unmarshal(data, &f); err != nil {
+				c.sendError(protocol.ErrBadRequest, nil, 0)
+				continue
+			}
+			// Все signaling-кадры звонков делят одну корзину (10/сек, burst 20).
+			if !c.hub.RateLimit().Allow(from, "call") {
+				c.sendError(protocol.ErrRateLimited, nil, 0)
+				continue
+			}
+			c.hub.OnCallOffer(c, &f)
+		case "call_answer":
+			var f protocol.CallAnswerFrame
+			if err := json.Unmarshal(data, &f); err != nil {
+				c.sendError(protocol.ErrBadRequest, nil, 0)
+				continue
+			}
+			if !c.hub.RateLimit().Allow(from, "call") {
+				c.sendError(protocol.ErrRateLimited, nil, 0)
+				continue
+			}
+			c.hub.OnCallAnswer(c, &f)
+		case "call_ice":
+			var f protocol.CallIceFrame
+			if err := json.Unmarshal(data, &f); err != nil {
+				c.sendError(protocol.ErrBadRequest, nil, 0)
+				continue
+			}
+			if !c.hub.RateLimit().Allow(from, "call") {
+				c.sendError(protocol.ErrRateLimited, nil, 0)
+				continue
+			}
+			c.hub.OnCallIce(c, &f)
+		case "call_end":
+			var f protocol.CallEndFrame
+			if err := json.Unmarshal(data, &f); err != nil {
+				c.sendError(protocol.ErrBadRequest, nil, 0)
+				continue
+			}
+			if !c.hub.RateLimit().Allow(from, "call") {
+				c.sendError(protocol.ErrRateLimited, nil, 0)
+				continue
+			}
+			c.hub.OnCallEnd(c, &f)
+		case "call_reject":
+			var f protocol.CallRejectFrame
+			if err := json.Unmarshal(data, &f); err != nil {
+				c.sendError(protocol.ErrBadRequest, nil, 0)
+				continue
+			}
+			if !c.hub.RateLimit().Allow(from, "call") {
+				c.sendError(protocol.ErrRateLimited, nil, 0)
+				continue
+			}
+			c.hub.OnCallReject(c, &f)
 		case "pong":
 			// Pong — признак активности: обновляем last_seen.
 			c.hub.Touch(from)

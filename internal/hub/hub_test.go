@@ -46,9 +46,32 @@ func testServer(t *testing.T) (*httptest.Server, *hub.Hub) {
 	return testServerWithReadStore(t, readstore.NewNoopReadStore())
 }
 
+// testServerOpts — то, что в конкретном тесте может отличаться от
+// дефолтов testServer.
+type testServerOpts struct {
+	readStore readstore.ReadStore
+	// callTimeout — таймаут ringing для тестов звонков (0 — дефолт 30 с).
+	callTimeout time.Duration
+}
+
 // testServerWithReadStore — как testServer, но с заданным ReadStore
 // (нужно для проверки hwm без Redis).
 func testServerWithReadStore(t *testing.T, rs readstore.ReadStore) (*httptest.Server, *hub.Hub) {
+	t.Helper()
+	return testServerWithOptions(t, testServerOpts{readStore: rs})
+}
+
+// testServerWithCallTimeout — сервер с укороченным таймаутом ringing:
+// реальные 30 секунд в тестах звонков не ждём.
+func testServerWithCallTimeout(t *testing.T, timeout time.Duration) (*httptest.Server, *hub.Hub) {
+	t.Helper()
+	return testServerWithOptions(t, testServerOpts{
+		readStore:   readstore.NewNoopReadStore(),
+		callTimeout: timeout,
+	})
+}
+
+func testServerWithOptions(t *testing.T, o testServerOpts) (*httptest.Server, *hub.Hub) {
 	t.Helper()
 
 	users, err := auth.LoadUsers(writeTempFile(t, "users.json", `[
@@ -82,6 +105,8 @@ func testServerWithReadStore(t *testing.T, rs readstore.ReadStore) (*httptest.Se
 			PresenceBurst:         5,
 			TypingPerSec:          1,
 			TypingBurst:           2,
+			CallPerSec:            10,
+			CallBurst:             20,
 			ProfilePerMin:         60,
 			ProfileBurst:          10,
 			PreAuthConnsPerMin:    1000,
@@ -99,16 +124,17 @@ func testServerWithReadStore(t *testing.T, rs readstore.ReadStore) (*httptest.Se
 		t.Fatalf("profiles: %v", err)
 	}
 	h := hub.New(hub.Deps{
-		Users:          users,
-		Chats:          chatsRepo,
-		Seq:            seq.NewStore(),
-		Buffer:         buffer.NewNoopMsgBuffer(),
-		ReactionBuffer: buffer.NewNoopReactionBuffer(),
-		ReadStore:      rs,
-		RateLimit:      rl,
-		Config:         cfg,
-		Logger:         logger.New(false),
-		Profiles:       profiles,
+		Users:           users,
+		Chats:           chatsRepo,
+		Seq:             seq.NewStore(),
+		Buffer:          buffer.NewNoopMsgBuffer(),
+		ReactionBuffer:  buffer.NewNoopReactionBuffer(),
+		ReadStore:       o.readStore,
+		RateLimit:       rl,
+		Config:          cfg,
+		Logger:          logger.New(false),
+		Profiles:        profiles,
+		CallRingTimeout: o.callTimeout,
 	})
 
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
@@ -156,6 +182,7 @@ func testServerWithProfiles(t *testing.T) (*httptest.Server, *hub.Hub, *profile.
 			AckPerSec: 20, AckBurst: 50,
 			ReadPerSec: 5, ReadBurst: 10,
 			PresencePerSec: 2, PresenceBurst: 5,
+			CallPerSec: 10, CallBurst: 20,
 			ProfilePerMin: 60, ProfileBurst: 10,
 			PreAuthConnsPerMin:    1000,
 			PreAuthBurst:          100,

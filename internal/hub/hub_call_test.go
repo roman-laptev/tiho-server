@@ -1,0 +1,234 @@
+package hub_test
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"messenger/internal/testclient"
+)
+
+// callCandidate — типичный ICE-кандидат (структура RTCIceCandidateInit).
+const callCandidate = `{"candidate":"candidate:1 1 udp 1 10.0.0.1 5000 typ host","sdpMid":"0","sdpMLineIndex":0}`
+
+// mustAuthCallClient — dial + auth + auth_ok; соединение закрывается
+// автоматически по завершении теста.
+func mustAuthCallClient(t *testing.T, url, token string) *testclient.Client {
+	t.Helper()
+	c := mustDial(t, url)
+	if err := c.Auth(token); err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+	if _, err := c.DecodeAuthOK(); err != nil {
+		t.Fatalf("auth_ok: %v", err)
+	}
+	t.Cleanup(c.Close)
+	return c
+}
+
+// TestCallOfferAnswerIce — полный цикл звонка: offer → answer → ICE в обе
+// стороны → call_end(hangup). Проверяет, что поля кадров (call_id, from,
+// sdp, candidate) доходят без искажений.
+func TestCallOfferAnswerIce(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustAuthCallClient(t, srv.URL, aliceToken)
+	bob := mustAuthCallClient(t, srv.URL, bobToken)
+
+	const callID = "call-1"
+
+	// A → B: offer.
+	if err := alice.SendCallOffer(callID, bobID, "v=0 offer"); err != nil {
+		t.Fatalf("offer: %v", err)
+	}
+	offer, err := bob.DecodeCallOffer()
+	if err != nil {
+		t.Fatalf("call_offer: %v", err)
+	}
+	if offer.CallID != callID || offer.From != aliceID || offer.SDP != "v=0 offer" {
+		t.Fatalf("call_offer = %+v", offer)
+	}
+
+	// B → A: answer.
+	if err := bob.SendCallAnswer(callID, "v=0 answer"); err != nil {
+		t.Fatalf("answer: %v", err)
+	}
+	answer, err := alice.DecodeCallAnswer()
+	if err != nil {
+		t.Fatalf("call_answer: %v", err)
+	}
+	if answer.CallID != callID || answer.SDP != "v=0 answer" {
+		t.Fatalf("call_answer = %+v", answer)
+	}
+
+	// ICE в обе стороны: candidate пересылается как есть.
+	cand := json.RawMessage(callCandidate)
+	if err := alice.SendCallIce(callID, cand); err != nil {
+		t.Fatalf("ice A: %v", err)
+	}
+	ice, err := bob.DecodeCallIce()
+	if err != nil {
+		t.Fatalf("call_ice to bob: %v", err)
+	}
+	if ice.CallID != callID || ice.From != aliceID || string(ice.Candidate) != string(cand) {
+		t.Fatalf("call_ice = %+v (candidate %s)", ice, string(ice.Candidate))
+	}
+	if err := bob.SendCallIce(callID, cand); err != nil {
+		t.Fatalf("ice B: %v", err)
+	}
+	ice, err = alice.DecodeCallIce()
+	if err != nil {
+		t.Fatalf("call_ice to alice: %v", err)
+	}
+	if ice.CallID != callID || ice.From != bobID {
+		t.Fatalf("call_ice (alice) = %+v", ice)
+	}
+
+	// A завершает звонок: B получает call_end(hangup).
+	if err := alice.SendCallEnd(callID, "hangup"); err != nil {
+		t.Fatalf("end: %v", err)
+	}
+	end, err := bob.DecodeCallEnd()
+	if err != nil {
+		t.Fatalf("call_end: %v", err)
+	}
+	if end.CallID != callID || end.From != aliceID || end.Reason != "hangup" {
+		t.Fatalf("call_end = %+v", end)
+	}
+}
+
+// TestCallTimeout — звонок без ответа: по таймауту ringing (в тесте
+// укорочен до 200 мс; боевой дефолт — 30 с) call_end(timeout) приходит
+// обоим участникам.
+func TestCallTimeout(t *testing.T) {
+	srv, _ := testServerWithCallTimeout(t, 200*time.Millisecond)
+	alice := mustAuthCallClient(t, srv.URL, aliceToken)
+	bob := mustAuthCallClient(t, srv.URL, bobToken)
+
+	const callID = "call-timeout"
+	if err := alice.SendCallOffer(callID, bobID, "v=0 offer"); err != nil {
+		t.Fatalf("offer: %v", err)
+	}
+	if _, err := bob.DecodeCallOffer(); err != nil {
+		t.Fatalf("call_offer: %v", err)
+	}
+
+	// Никто не отвечает: каждому приходит call_end с причиной timeout.
+	for name, c := range map[string]*testclient.Client{"alice": alice, "bob": bob} {
+		end, err := c.DecodeCallEnd()
+		if err != nil {
+			t.Fatalf("%s call_end: %v", name, err)
+		}
+		if end.CallID != callID || end.Reason != "timeout" {
+			t.Fatalf("%s call_end = %+v", name, end)
+		}
+	}
+}
+
+// TestCallOffline — офлайн-получатель: звонок не создаётся, инициатор
+// сразу получает call_end с причиной offline.
+func TestCallOffline(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustAuthCallClient(t, srv.URL, aliceToken)
+	// bob не подключается — он офлайн.
+
+	const callID = "call-offline"
+	if err := alice.SendCallOffer(callID, bobID, "v=0 offer"); err != nil {
+		t.Fatalf("offer: %v", err)
+	}
+	end, err := alice.DecodeCallEnd()
+	if err != nil {
+		t.Fatalf("call_end: %v", err)
+	}
+	if end.CallID != callID || end.Reason != "offline" {
+		t.Fatalf("call_end = %+v", end)
+	}
+}
+
+// TestCallReject — вызываемый отклоняет звонок: инициатор получает
+// call_reject, состояние звонка удаляется (ICE по этому call_id уже
+// не доставляется).
+func TestCallReject(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustAuthCallClient(t, srv.URL, aliceToken)
+	bob := mustAuthCallClient(t, srv.URL, bobToken)
+
+	const callID = "call-reject"
+	if err := alice.SendCallOffer(callID, bobID, "v=0 offer"); err != nil {
+		t.Fatalf("offer: %v", err)
+	}
+	if _, err := bob.DecodeCallOffer(); err != nil {
+		t.Fatalf("call_offer: %v", err)
+	}
+
+	if err := bob.SendCallReject(callID); err != nil {
+		t.Fatalf("reject: %v", err)
+	}
+	rej, err := alice.DecodeCallReject()
+	if err != nil {
+		t.Fatalf("call_reject: %v", err)
+	}
+	if rej.CallID != callID || rej.From != bobID {
+		t.Fatalf("call_reject = %+v", rej)
+	}
+
+	// Состояние удалено: ICE по завершённому звонку не пересылается.
+	if err := alice.SendCallIce(callID, json.RawMessage(callCandidate)); err != nil {
+		t.Fatalf("ice: %v", err)
+	}
+	if err := bob.WaitNoFrame("call_ice", 300*time.Millisecond); err != nil {
+		t.Fatalf("call_ice after reject: %v", err)
+	}
+}
+
+// TestCallDisconnect — обрыв связи участника завершает его звонки:
+// собеседнику уходит call_end(reason=error) от обрывающегося, состояние
+// удаляется (иначе connected-звонок висел бы в памяти до рестарта).
+func TestCallDisconnect(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustAuthCallClient(t, srv.URL, aliceToken)
+	bob := mustAuthCallClient(t, srv.URL, bobToken)
+
+	const callID = "call-disconnect"
+	if err := alice.SendCallOffer(callID, bobID, "v=0 offer"); err != nil {
+		t.Fatalf("offer: %v", err)
+	}
+	if _, err := bob.DecodeCallOffer(); err != nil {
+		t.Fatalf("call_offer: %v", err)
+	}
+	if err := bob.SendCallAnswer(callID, "v=0 answer"); err != nil {
+		t.Fatalf("answer: %v", err)
+	}
+	if _, err := alice.DecodeCallAnswer(); err != nil {
+		t.Fatalf("call_answer: %v", err)
+	}
+
+	// bob отваливается: alice получает call_end(error) от bob.
+	bob.Close()
+	end, err := alice.DecodeCallEnd()
+	if err != nil {
+		t.Fatalf("call_end: %v", err)
+	}
+	if end.CallID != callID || end.From != bobID || end.Reason != "error" {
+		t.Fatalf("call_end = %+v", end)
+	}
+}
+
+// TestCallRateLimit — signaling-кадры звонков ограничены общей корзиной
+// (10/сек, burst 20): пачка сверх burst получает error rate_limited.
+func TestCallRateLimit(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustAuthCallClient(t, srv.URL, aliceToken)
+
+	for i := 0; i < 25; i++ {
+		if err := alice.SendCallIce("burst", json.RawMessage(callCandidate)); err != nil {
+			t.Fatalf("ice %d: %v", i, err)
+		}
+	}
+	e, err := alice.DecodeError()
+	if err != nil {
+		t.Fatalf("error: %v", err)
+	}
+	if e.Code != "rate_limited" {
+		t.Fatalf("code = %q, want rate_limited", e.Code)
+	}
+}

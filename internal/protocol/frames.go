@@ -139,6 +139,45 @@ type KeyRequestFrame struct {
 	To   string `json:"to"`
 }
 
+// CallOfferFrame — клиент начинает голосовой звонок адресату `to`
+// (SDP offer, PROTOCOL.md §4.13). Получатель узнаёт инициатора из
+// CallOfferOutFrame.From.
+type CallOfferFrame struct {
+	Type   string `json:"type"`
+	CallID string `json:"call_id"`
+	To     string `json:"to"`
+	SDP    string `json:"sdp"`
+}
+
+// CallAnswerFrame — вызываемый принял звонок (SDP answer).
+type CallAnswerFrame struct {
+	Type   string `json:"type"`
+	CallID string `json:"call_id"`
+	SDP    string `json:"sdp"`
+}
+
+// CallIceFrame — ICE-кандидат звонка. Candidate пробрасывается сервером
+// как есть (json.RawMessage): сервер в содержимое ICE не заглядывает.
+type CallIceFrame struct {
+	Type      string          `json:"type"`
+	CallID    string          `json:"call_id"`
+	Candidate json.RawMessage `json:"candidate"`
+}
+
+// CallEndFrame — участник завершает звонок. Reason — причина из белого
+// списка (CallReasonHangup / CallReasonError); пустое значение = hangup.
+type CallEndFrame struct {
+	Type   string `json:"type"`
+	CallID string `json:"call_id"`
+	Reason string `json:"reason"`
+}
+
+// CallRejectFrame — вызываемый отклонил входящий звонок.
+type CallRejectFrame struct {
+	Type   string `json:"type"`
+	CallID string `json:"call_id"`
+}
+
 // ---- Сервер → клиент ----
 
 type AuthOKFrame struct {
@@ -181,6 +220,45 @@ type ProfileFrame struct {
 type KeyRequestOutFrame struct {
 	Type string `json:"type"`
 	From string `json:"from"`
+}
+
+// CallOfferOutFrame — сервер → вызываемому: входящий звонок от `from`.
+type CallOfferOutFrame struct {
+	Type   string `json:"type"`
+	CallID string `json:"call_id"`
+	From   string `json:"from"`
+	SDP    string `json:"sdp"`
+}
+
+// CallAnswerOutFrame — сервер → инициатору звонка: собеседник принял.
+type CallAnswerOutFrame struct {
+	Type   string `json:"type"`
+	CallID string `json:"call_id"`
+	SDP    string `json:"sdp"`
+}
+
+// CallIceOutFrame — сервер → собеседнику: ICE-кандидат от `from`.
+type CallIceOutFrame struct {
+	Type      string          `json:"type"`
+	CallID    string          `json:"call_id"`
+	From      string          `json:"from"`
+	Candidate json.RawMessage `json:"candidate"`
+}
+
+// CallEndOutFrame — сервер → собеседнику: звонок завершён.
+// Reason: hangup | timeout | offline | error.
+type CallEndOutFrame struct {
+	Type   string `json:"type"`
+	CallID string `json:"call_id"`
+	From   string `json:"from"`
+	Reason string `json:"reason"`
+}
+
+// CallRejectOutFrame — сервер → инициатору: собеседник отклонил звонок.
+type CallRejectOutFrame struct {
+	Type   string `json:"type"`
+	CallID string `json:"call_id"`
+	From   string `json:"from"`
 }
 
 type ChatView struct {
@@ -328,6 +406,15 @@ const (
 	// (payload — SKDM, зашифрованный 1:1 через Signal). Сервер пересылает
 	// его как обычное сообщение, не заглядывая внутрь.
 	EncSkdm = "skdm"
+)
+
+// Причины завершения звонка (call_end.reason, PROTOCOL.md §4.13).
+// hangup и error присылает клиент; timeout и offline — только сервер.
+const (
+	CallReasonHangup  = "hangup"
+	CallReasonTimeout = "timeout"
+	CallReasonOffline = "offline"
+	CallReasonError   = "error"
 )
 
 const (
