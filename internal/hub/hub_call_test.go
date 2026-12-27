@@ -2,9 +2,11 @@ package hub_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
+	"messenger/internal/protocol"
 	"messenger/internal/readstore"
 	"messenger/internal/testclient"
 )
@@ -94,6 +96,127 @@ func TestCallOfferAnswerIce(t *testing.T) {
 	}
 	if end.CallID != callID || end.From != aliceID || end.Reason != "hangup" {
 		t.Fatalf("call_end = %+v", end)
+	}
+}
+
+// TestCallOfferVideo — видеозвонок: call_offer с video:true доставляется
+// вызываемому с флагом video:true (сервер пробрасывает флаг).
+func TestCallOfferVideo(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustAuthCallClient(t, srv.URL, aliceToken)
+	bob := mustAuthCallClient(t, srv.URL, bobToken)
+
+	const callID = "call-video-offer"
+	if err := alice.SendCallOfferVideo(callID, bobID, "v=0 offer video"); err != nil {
+		t.Fatalf("offer: %v", err)
+	}
+	offer, err := bob.DecodeCallOffer()
+	if err != nil {
+		t.Fatalf("call_offer: %v", err)
+	}
+	if offer.CallID != callID || offer.From != aliceID || offer.SDP != "v=0 offer video" {
+		t.Fatalf("call_offer = %+v", offer)
+	}
+	if !offer.Video {
+		t.Fatalf("call_offer.Video = false, want true (%+v)", offer)
+	}
+}
+
+// TestCallAnswerVideo — видеозвонок состоялся: call_offer(video:true) →
+// call_answer(video:true) → инициатор получает call_answer с video:true.
+func TestCallAnswerVideo(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustAuthCallClient(t, srv.URL, aliceToken)
+	bob := mustAuthCallClient(t, srv.URL, bobToken)
+
+	const callID = "call-video-answer"
+	if err := alice.SendCallOfferVideo(callID, bobID, "v=0 offer video"); err != nil {
+		t.Fatalf("offer: %v", err)
+	}
+	if _, err := bob.DecodeCallOffer(); err != nil {
+		t.Fatalf("call_offer: %v", err)
+	}
+	if err := bob.SendCallAnswerVideo(callID, "v=0 answer video"); err != nil {
+		t.Fatalf("answer: %v", err)
+	}
+	answer, err := alice.DecodeCallAnswer()
+	if err != nil {
+		t.Fatalf("call_answer: %v", err)
+	}
+	if answer.CallID != callID || answer.SDP != "v=0 answer video" {
+		t.Fatalf("call_answer = %+v", answer)
+	}
+	if !answer.Video {
+		t.Fatalf("call_answer.Video = false, want true (%+v)", answer)
+	}
+}
+
+// TestCallOfferAudioCompat — совместимость: call_offer без поля video
+// (старый клиент) доставляется как аудиозвонок, в кадре адресату поля
+// video нет вовсе (omitempty).
+func TestCallOfferAudioCompat(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustAuthCallClient(t, srv.URL, aliceToken)
+	bob := mustAuthCallClient(t, srv.URL, bobToken)
+
+	const callID = "call-audio-offer"
+	if err := alice.SendCallOffer(callID, bobID, "v=0 offer audio"); err != nil {
+		t.Fatalf("offer: %v", err)
+	}
+	raw, err := bob.Wait("call_offer")
+	if err != nil {
+		t.Fatalf("call_offer: %v", err)
+	}
+	// Поле отсутствует в JSON — старый клиент не увидит незнакомого поля.
+	if strings.Contains(string(raw), `"video"`) {
+		t.Fatalf("call_offer без video содержит поле video: %s", string(raw))
+	}
+	var offer protocol.CallOfferOutFrame
+	if err := json.Unmarshal(raw, &offer); err != nil {
+		t.Fatalf("unmarshal call_offer: %v", err)
+	}
+	if offer.CallID != callID || offer.From != aliceID {
+		t.Fatalf("call_offer = %+v", offer)
+	}
+	if offer.Video {
+		t.Fatalf("call_offer.Video = true, want false (%+v)", offer)
+	}
+}
+
+// TestCallAnswerAudioCompat — деградация до аудио: инициатор просил видео
+// (call_offer video:true), вызываемый ответил без video → инициатор получает
+// call_answer с video:false (поле отсутствует в JSON).
+func TestCallAnswerAudioCompat(t *testing.T) {
+	srv, _ := testServer(t)
+	alice := mustAuthCallClient(t, srv.URL, aliceToken)
+	bob := mustAuthCallClient(t, srv.URL, bobToken)
+
+	const callID = "call-audio-answer"
+	if err := alice.SendCallOfferVideo(callID, bobID, "v=0 offer video"); err != nil {
+		t.Fatalf("offer: %v", err)
+	}
+	if _, err := bob.DecodeCallOffer(); err != nil {
+		t.Fatalf("call_offer: %v", err)
+	}
+	if err := bob.SendCallAnswer(callID, "v=0 answer audio"); err != nil {
+		t.Fatalf("answer: %v", err)
+	}
+	raw, err := alice.Wait("call_answer")
+	if err != nil {
+		t.Fatalf("call_answer: %v", err)
+	}
+	if strings.Contains(string(raw), `"video"`) {
+		t.Fatalf("call_answer без video содержит поле video: %s", string(raw))
+	}
+	var answer protocol.CallAnswerOutFrame
+	if err := json.Unmarshal(raw, &answer); err != nil {
+		t.Fatalf("unmarshal call_answer: %v", err)
+	}
+	if answer.CallID != callID {
+		t.Fatalf("call_answer = %+v", answer)
+	}
+	if answer.Video {
+		t.Fatalf("call_answer.Video = true, want false (%+v)", answer)
 	}
 }
 

@@ -139,21 +139,25 @@ type KeyRequestFrame struct {
 	To   string `json:"to"`
 }
 
-// CallOfferFrame — клиент начинает голосовой звонок адресату `to`
-// (SDP offer, PROTOCOL.md §4.13). Получатель узнаёт инициатора из
-// CallOfferOutFrame.From.
+// CallOfferFrame — клиент начинает звонок адресату `to` (SDP offer,
+// PROTOCOL.md §4.13). Получатель узнаёт инициатора из CallOfferOutFrame.From.
+// Video — инициатор предлагает видеозвонок; false (поле отсутствует) —
+// обычный аудиозвонок.
 type CallOfferFrame struct {
 	Type   string `json:"type"`
 	CallID string `json:"call_id"`
 	To     string `json:"to"`
 	SDP    string `json:"sdp"`
+	Video  bool   `json:"video,omitempty"`
 }
 
-// CallAnswerFrame — вызываемый принял звонок (SDP answer).
+// CallAnswerFrame — вызываемый принял звонок (SDP answer). Video — ответ с
+// видео (true) или аудио-only (false, поле отсутствует).
 type CallAnswerFrame struct {
 	Type   string `json:"type"`
 	CallID string `json:"call_id"`
 	SDP    string `json:"sdp"`
+	Video  bool   `json:"video,omitempty"`
 }
 
 // CallIceFrame — ICE-кандидат звонка. Candidate пробрасывается сервером
@@ -229,18 +233,22 @@ type KeyRequestOutFrame struct {
 }
 
 // CallOfferOutFrame — сервер → вызываемому: входящий звонок от `from`.
+// Video — видеозвонок (false/поле отсутствует — аудиозвонок).
 type CallOfferOutFrame struct {
 	Type   string `json:"type"`
 	CallID string `json:"call_id"`
 	From   string `json:"from"`
 	SDP    string `json:"sdp"`
+	Video  bool   `json:"video,omitempty"`
 }
 
 // CallAnswerOutFrame — сервер → инициатору звонка: собеседник принял.
+// Video — ответ с видео (true) или аудио-only (false, поле отсутствует).
 type CallAnswerOutFrame struct {
 	Type   string `json:"type"`
 	CallID string `json:"call_id"`
 	SDP    string `json:"sdp"`
+	Video  bool   `json:"video,omitempty"`
 }
 
 // CallIceOutFrame — сервер → собеседнику: ICE-кандидат от `from`.

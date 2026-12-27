@@ -24,6 +24,10 @@ type CallState struct {
 	To        string    // вызываемый
 	Status    string    // ringing | connected
 	CreatedAt time.Time // момент создания (call_offer)
+	// Video — инициатор запросил видеозвонок (флаг video в call_offer).
+	// Факт видео в ответе вызываемого сервер не хранит: он лишь пробрасывает
+	// video из call_answer инициатору (деградация до аудио — решение клиента).
+	Video bool
 	// timer — таймер таймаута ringing; останавливается при ответе/завершении.
 	timer *time.Timer
 }
@@ -82,17 +86,23 @@ func (h *Hub) OnCallOffer(c Conn, f *protocol.CallOfferFrame) {
 		To:        f.To,
 		Status:    callStatusRinging,
 		CreatedAt: time.Now(),
+		Video:     f.Video,
 	}
 	h.calls[callID] = st
 	st.timer = time.AfterFunc(h.callTimeout(), func() { h.onCallTimeout(callID) })
 	h.mu.Unlock()
 
-	h.deps.Logger.Event(from, "call offer -> "+f.To)
+	kind := "call offer -> "
+	if f.Video {
+		kind = "video call offer -> "
+	}
+	h.deps.Logger.Event(from, kind+f.To)
 	h.sendToClient(f.To, protocol.CallOfferOutFrame{
 		Type:   "call_offer",
 		CallID: callID,
 		From:   from,
 		SDP:    f.SDP,
+		Video:  f.Video,
 	})
 }
 
@@ -143,10 +153,13 @@ func (h *Hub) OnCallAnswer(c Conn, f *protocol.CallAnswerFrame) {
 	initiator := st.From
 	h.mu.Unlock()
 
+	// Video из ответа пробрасываем как есть: false (поле отсутствует) —
+	// вызываемый принял звонок только со звуком (деградация до аудио).
 	h.sendToClient(initiator, protocol.CallAnswerOutFrame{
 		Type:   "call_answer",
 		CallID: f.CallID,
 		SDP:    f.SDP,
+		Video:  f.Video,
 	})
 }
 

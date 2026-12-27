@@ -120,6 +120,8 @@ func (c *Client) SendPresenceSet(active bool) error {
 }
 
 // SendCallOffer отправляет call_offer — начало звонка (PROTOCOL.md §4.13).
+// Кадр уходит без поля video (аудиозвонок) — так проверяется совместимость
+// со старыми клиентами.
 func (c *Client) SendCallOffer(callID, to, sdp string) error {
 	return c.SendRaw(protocol.CallOfferFrame{
 		Type:   "call_offer",
@@ -129,12 +131,35 @@ func (c *Client) SendCallOffer(callID, to, sdp string) error {
 	})
 }
 
+// SendCallOfferVideo отправляет call_offer с video:true — видеозвонок.
+func (c *Client) SendCallOfferVideo(callID, to, sdp string) error {
+	return c.SendRaw(protocol.CallOfferFrame{
+		Type:   "call_offer",
+		CallID: callID,
+		To:     to,
+		SDP:    sdp,
+		Video:  true,
+	})
+}
+
 // SendCallAnswer отправляет call_answer — вызываемый принял звонок.
+// Кадр уходит без поля video (аудио-only) — совместимость со старыми клиентами.
 func (c *Client) SendCallAnswer(callID, sdp string) error {
 	return c.SendRaw(protocol.CallAnswerFrame{
 		Type:   "call_answer",
 		CallID: callID,
 		SDP:    sdp,
+	})
+}
+
+// SendCallAnswerVideo отправляет call_answer с video:true — вызываемый принял
+// звонок с видео.
+func (c *Client) SendCallAnswerVideo(callID, sdp string) error {
+	return c.SendRaw(protocol.CallAnswerFrame{
+		Type:   "call_answer",
+		CallID: callID,
+		SDP:    sdp,
+		Video:  true,
 	})
 }
 
