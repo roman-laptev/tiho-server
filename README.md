@@ -12,10 +12,11 @@ WebSocket-relay для мессенджера с 1:1-чатами и групп�
 
 ## Релизы
 
-Последний релиз: [v1.3.0](https://github.com/roman-laptev/tiho-server/releases/latest)
-— бинарник `tiho-server_1.3.0_linux_amd64`, `install.sh`, SHA256-суммы
-(в 1.3.0 — флаг `video` в сигналинге видеозвонков 1:1; в 1.2.0 — сигналинг
-голосовых звонков 1:1 и встроенный TURN-сервер).
+Последний релиз: [v1.3.1](https://github.com/roman-laptev/tiho-server/releases/latest)
+— бинарник `tiho-server_1.3.1_linux_amd64`, `install.sh`, SHA256-суммы
+(в 1.3.1 — лимит аватарки поднят до 512 КБ; в 1.3.0 — флаг `video` в
+сигналинге видеозвонков 1:1; в 1.2.0 — сигналинг голосовых звонков 1:1 и
+встроенный TURN-сервер).
 
 Установка на сервер (Linux amd64, Go не нужен):
 
