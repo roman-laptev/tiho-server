@@ -128,7 +128,7 @@ offline — ошибка `buffer_unavailable`.
 - `GET /media/{sha256}` — download медиа (доступ по общему чату),
   `HEAD /media/{sha256}` — проверка наличия,
   `POST /media/{sha256}/touch` — продлить TTL (только владелец).
-- `PUT /avatar` — загрузка аватарки (JPEG-квадрат ≤256 КБ), `GET /avatar/{sha256}` —
+- `PUT /avatar` — загрузка аватарки (JPEG-квадрат ≤512 КБ), `GET /avatar/{sha256}` —
   скачивание (доступ по общему чату).
 - `GET /avatar/` и `/media/` без параметров — 404.
 

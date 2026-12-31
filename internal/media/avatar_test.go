@@ -129,7 +129,7 @@ func TestUploadAvatarNotJPEG(t *testing.T) {
 	}
 }
 
-// TestUploadAvatarTooLarge — больше 256 KB → 413.
+// TestUploadAvatarTooLarge — больше 512 KB → 413.
 func TestUploadAvatarTooLarge(t *testing.T) {
 	h, _, _ := setupAvatarHandlers(t)
 	big := make([]byte, MaxAvatarBytes+10)
@@ -137,6 +137,24 @@ func TestUploadAvatarTooLarge(t *testing.T) {
 	rec := putAvatar(t, h, "tok-a", big)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("want 413, got %d", rec.Code)
+	}
+}
+
+// TestUploadAvatarLarge1024 — новая клиентская аватарка 1024×1024 (нужна для
+// полноэкранного показа) проходит лимит 512 KB.
+func TestUploadAvatarLarge1024(t *testing.T) {
+	h, profiles, _ := setupAvatarHandlers(t)
+	data := makeJPEG(t, 1024, 1024)
+	if len(data) > MaxAvatarBytes {
+		t.Fatalf("тестовый JPEG %d байт больше лимита %d", len(data), MaxAvatarBytes)
+	}
+
+	rec := putAvatar(t, h, "tok-a", data)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := profiles.Get("alice").AvatarVersion; got == "" {
+		t.Fatal("версия аватарки не обновлена")
 	}
 }
 

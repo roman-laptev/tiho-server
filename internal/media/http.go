@@ -265,7 +265,7 @@ func verifySHA256(body []byte, want string) bool {
 	return hex.EncodeToString(sum[:]) == want
 }
 
-// PUT /avatar (тело — сырые байты JPEG, квадрат, ≤ 256 KB).
+// PUT /avatar (тело — сырые байты JPEG, квадрат, ≤ 512 KB).
 // Без query — аватарка пользователя: сохраняет avatar_version в профиле и
 // рассылает кадр profile участникам чатов (PROTOCOL.md §4.9.6).
 // С query `?chat_id=grp:...` — аватарка группы: проверяет членство, пишет
